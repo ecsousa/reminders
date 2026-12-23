@@ -25,7 +25,7 @@ pub async fn init_db(db_folder: &str) -> Connection {
             "CREATE INDEX IF NOT EXISTS idx_reminders_username_creation_time ON reminders(username, creation_time)",
             [],
         )?;
-        Ok(())
+        Ok::<(), rusqlite::Error>(())
     }).await.expect("Failed to initialize database schema");
 
     conn

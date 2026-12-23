@@ -1,5 +1,5 @@
 # Stage 1: Build Frontend
-FROM node:18-alpine AS frontend-builder
+FROM node:26-alpine AS frontend-builder
 WORKDIR /app
 COPY frontend/package*.json ./
 RUN npm install
@@ -7,17 +7,17 @@ COPY frontend/ ./
 RUN npm run build
 
 # Stage 2: Build Backend
-FROM rust:1.80-slim-bookworm AS backend-builder
+FROM rust:1-slim-trixie AS backend-builder
 WORKDIR /app
 
-# Install build dependencies for SQLite
-RUN apt-get update && apt-get install -y libsqlite3-dev pkg-config
+# Install build dependencies for SQLite and TLS
+RUN apt-get update && apt-get install -y libsqlite3-dev pkg-config cmake
 
 COPY backend/ ./
 RUN cargo build --release
 
 # Stage 3: Final Image
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 WORKDIR /app
 
 # Install runtime dependencies for SQLite

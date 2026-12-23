@@ -1074,7 +1074,7 @@ mod tests {
                 )",
                 [],
             )?;
-            Ok(())
+            Ok::<(), rusqlite::Error>(())
         })
         .await
         .unwrap();

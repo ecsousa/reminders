@@ -29,7 +29,7 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
             "/reminders",
             post(handlers::create_reminder).get(handlers::get_reminders),
         )
-        .route("/reminders/:id", delete(handlers::delete_reminder))
+        .route("/reminders/{id}", delete(handlers::delete_reminder))
         .route("/trigger-reminders", put(handlers::trigger_reminders))
         .layer(axum_middleware::from_fn(middleware::auth_middleware))
         .layer(axum::extract::Extension(config));

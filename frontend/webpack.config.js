@@ -34,9 +34,12 @@ module.exports = {
     port: 3000,
     historyApiFallback: true,
     hot: true,
-    proxy: {
-      '/api': 'http://localhost:8080'
-    }
+    proxy: [
+      {
+        context: ['/api'],
+        target: 'http://localhost:8080'
+      }
+    ]
   },
   resolve: {
     extensions: ['.js', '.jsx', '.ts', '.tsx']
