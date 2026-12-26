@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 
 interface UserInfo {
@@ -54,6 +54,7 @@ const App: React.FC = () => {
   const [notificationUrl, setNotificationUrl] = useState('');
   const [savingUrl, setSavingUrl] = useState(false);
   const [urlFeedback, setUrlFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const redirectingToLoginRef = useRef(false);
 
   useEffect(() => {
     const interceptorId = axios.interceptors.response.use(
@@ -61,8 +62,14 @@ const App: React.FC = () => {
       (error) => {
         const status = error?.response?.status;
         const reqUrl: string = error?.config?.url || '';
-        if (status === 401 && reqUrl.startsWith('/api')) {
-          window.location.assign('/auth/login');
+        if (status === 401 && reqUrl.startsWith('/api') && !redirectingToLoginRef.current) {
+          redirectingToLoginRef.current = true;
+          const next = `${window.location.pathname}${window.location.search}`;
+          const loginUrl =
+            next && next !== '/'
+              ? `/auth/login?next=${encodeURIComponent(next)}`
+              : '/auth/login';
+          window.location.assign(loginUrl);
         }
         return Promise.reject(error);
       }
@@ -123,8 +130,7 @@ const App: React.FC = () => {
 
   useEffect(() => {
     fetchUserInfo();
-    fetchReminders();
-  }, [fetchUserInfo, fetchReminders]);
+  }, [fetchUserInfo]);
 
   useEffect(() => {
     if (route === 'config') {
@@ -158,8 +164,23 @@ const App: React.FC = () => {
 
   const copyToClipboard = async (text: string, onDone: () => void) => {
     try {
-      await navigator.clipboard.writeText(text);
-      onDone();
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        onDone();
+        return;
+      }
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      if (copied) {
+        onDone();
+      }
     } catch (error) {
       console.error('Clipboard copy failed:', error);
     }

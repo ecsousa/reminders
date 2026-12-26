@@ -261,8 +261,10 @@ pub fn validate_return_to(raw: Option<&str>) -> String {
         || s.starts_with("//")
         || s.contains('\\')
         || s.chars().any(|c| c.is_control())
-        || s.starts_with("/auth/callback")
-        || s.starts_with("/auth/logout")
+        || s == "/auth"
+        || s.starts_with("/auth/")
+        || s == "/api"
+        || s.starts_with("/api/")
     {
         return "/".to_string();
     }
@@ -578,17 +580,20 @@ pub async fn auth_callback(
     let secure = state.config.cookie_secure(&headers);
 
     if let Some(ref err) = query.error {
-        let msg = query
+        let has_desc = query
             .error_description
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|d| format!("Identity provider returned an error ({}): {}", err, d))
-            .unwrap_or_else(|| format!("Identity provider returned an error: {}", err));
-        tracing::warn!("OIDC callback received provider error: {}", err);
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        tracing::warn!(
+            "OIDC callback received provider error='{}' (has_description={})",
+            err,
+            has_desc
+        );
         return error_html_response(
             StatusCode::UNAUTHORIZED,
             "Sign-in failed",
-            &msg,
+            "The identity provider declined the sign-in request. Please try again.",
             true,
             secure,
         );
@@ -809,15 +814,28 @@ pub async fn auth_callback(
             {
                 if resp.status().is_success() {
                     if let Ok(userinfo) = resp.json::<Value>().await {
-                        if username.is_none() {
-                            username = extract_non_empty_claim(
-                                &userinfo,
-                                &state.config.oidc_username_claim,
-                            );
-                        }
-                        if name.is_none() {
-                            name =
-                                extract_non_empty_claim(&userinfo, &state.config.oidc_name_claim);
+                        let id_sub = claims.get("sub").and_then(|v| v.as_str());
+                        let ui_sub = userinfo.get("sub").and_then(|v| v.as_str());
+                        match (id_sub, ui_sub) {
+                            (Some(a), Some(b)) if crypto::constant_time_eq(a, b) => {
+                                if username.is_none() {
+                                    username = extract_non_empty_claim(
+                                        &userinfo,
+                                        &state.config.oidc_username_claim,
+                                    );
+                                }
+                                if name.is_none() {
+                                    name = extract_non_empty_claim(
+                                        &userinfo,
+                                        &state.config.oidc_name_claim,
+                                    );
+                                }
+                            }
+                            _ => {
+                                tracing::warn!(
+                                    "OIDC UserInfo sub claim missing or did not match ID token sub; ignoring UserInfo response"
+                                );
+                            }
                         }
                     }
                 }

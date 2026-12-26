@@ -240,7 +240,8 @@ pub async fn trigger_reminders(State(state): State<Arc<AppState>>, headers: Head
     // 2. Valid web session cookie (with CSRF check)
     // 3. Dev mode fallback
     // 4. 401 Unauthorized
-    let username = if let Some(api_key) = middleware::extract_api_key_header(&headers) {
+    let username = if middleware::has_api_key_header(&headers) {
+        let api_key = middleware::extract_api_key_header(&headers).unwrap_or_default();
         if api_key.is_empty() {
             return middleware::unauthorized_json_response();
         }

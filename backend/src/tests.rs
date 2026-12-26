@@ -89,6 +89,7 @@ async fn start_mock_idp(initial_key: RsaKeyPair) -> (String, Arc<Mutex<MockIdpSt
         next_id_token: None,
         next_access_token: Some("mock-access-token".to_string()),
         userinfo_response: json!({
+            "sub": "user-2",
             "preferred_username": "userinfo_alice",
             "name": "Alice From UserInfo"
         }),
@@ -298,6 +299,47 @@ async fn test_unauthenticated_spa_redirects_and_api_returns_401_and_ignores_auth
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"], "unauthorized");
     assert_eq!(json["login_url"], "/auth/login");
+
+    // 4. Unmatched /api/* route returns 401 JSON (never 302) when unauthenticated
+    let missing_api = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_api.status(), StatusCode::UNAUTHORIZED);
+    let missing_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(missing_api.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(missing_body["error"], "unauthorized");
+
+    // 5. Unauthenticated /favicon.ico returns 401 without setting reminders_oidc_tx
+    let favicon_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/favicon.ico")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(favicon_resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(extract_set_cookie(favicon_resp.headers(), OIDC_TX_COOKIE_NAME).is_none());
+
+    // 6. validate_return_to rejects /auth/* and /api/* prefixes to prevent loops
+    assert_eq!(oidc::validate_return_to(Some("/auth/login")), "/");
+    assert_eq!(oidc::validate_return_to(Some("/auth/callback")), "/");
+    assert_eq!(oidc::validate_return_to(Some("/api/reminders")), "/");
+    assert_eq!(oidc::validate_return_to(Some("//evil.com")), "/");
+    assert_eq!(oidc::validate_return_to(Some("/config")), "/config");
 }
 
 #[tokio::test]
@@ -604,6 +646,7 @@ async fn test_oidc_callback_rejects_errors_bad_state_tampered_cookie_bad_nonce_a
     )
     .unwrap();
     assert!(html.contains("/auth/login"));
+    assert!(!html.contains("User cancelled"));
 
     // Start valid login to obtain real tx cookie & state/nonce
     let login_resp = app
@@ -715,6 +758,36 @@ async fn test_oidc_callback_rejects_errors_bad_state_tampered_cookie_bad_nonce_a
         .await
         .unwrap();
     assert_eq!(expired_jwt.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. UserInfo sub mismatch (OIDC Core 1.0 §5.3.2) -> ignore userinfo and fail 401
+    {
+        let mut guard = idp.lock().await;
+        guard.userinfo_response = json!({
+            "sub": "different-subject",
+            "preferred_username": "attacker",
+            "name": "Attacker"
+        });
+        guard.next_id_token = Some(key.sign_jwt(&json!({
+            "iss": issuer,
+            "sub": "expected-subject",
+            "aud": "reminders-client",
+            "exp": now + 300,
+            "iat": now,
+            "nonce": valid_nonce
+        })));
+    }
+    let sub_mismatch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/auth/callback?code=abc&state={}", valid_state))
+                .header(header::COOKIE, &tx_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub_mismatch.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -1203,4 +1276,53 @@ async fn test_scoped_trigger_reminders_isolation_and_api_key_endpoint_restrictio
         .await
         .unwrap();
     assert_eq!(x_api_key_resp.status(), StatusCode::OK);
+
+    // Case-insensitive Bearer scheme per RFC 7235
+    let upper_bearer_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/trigger-reminders")
+                .header(header::AUTHORIZATION, format!("BEARER {}", alice_key))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upper_bearer_resp.status(), StatusCode::OK);
+
+    // Non-ASCII Authorization header must fail 401 (never fall through)
+    let non_ascii_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/trigger-reminders")
+                .header(
+                    header::AUTHORIZATION,
+                    axum::http::HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap(),
+                )
+                .header(header::COOKIE, &alice_cookie)
+                .header(header::ORIGIN, "https://reminders.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_ascii_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated unmatched /api/* returns 404 JSON
+    let auth_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/does-not-exist")
+                .header(header::COOKIE, &alice_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_404.status(), StatusCode::NOT_FOUND);
 }

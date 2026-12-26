@@ -10,12 +10,17 @@ mod oidc;
 mod tests;
 
 use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
     middleware as axum_middleware,
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
-    Router,
+    Json, Router,
 };
 use reqwest::Client;
+use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -24,6 +29,16 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use crate::config::Config;
 use crate::handlers::AppState;
 use crate::oidc::OidcClient;
+
+async fn api_not_found_fallback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config.is_dev() && oidc::read_session_cookie(&state.config, &headers).is_none() {
+        return middleware::unauthorized_json_response();
+    }
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+}
 
 pub fn build_app(app_state: Arc<AppState>) -> Router {
     let web_api_routes = Router::new()
@@ -45,7 +60,8 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
 
     let api_routes = Router::new()
         .merge(web_api_routes)
-        .route("/trigger-reminders", put(handlers::trigger_reminders));
+        .route("/trigger-reminders", put(handlers::trigger_reminders))
+        .fallback(api_not_found_fallback);
 
     let auth_routes = Router::new()
         .route("/auth/login", get(oidc::auth_login))
@@ -112,7 +128,7 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
         .route("/register", post(mcp::oauth_register))
         .layer(CorsLayer::permissive());
 
-    let static_dir = ServeDir::new("public").not_found_service(ServeFile::new("public/index.html"));
+    let static_dir = ServeDir::new("public").fallback(ServeFile::new("public/index.html"));
     let spa_service =
         Router::new()
             .fallback_service(static_dir)
@@ -128,7 +144,15 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
         .fallback_service(spa_service)
         .with_state(app_state)
         .layer(axum_middleware::from_fn(middleware::request_logger))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                )
+            }),
+        )
 }
 
 #[tokio::main]
@@ -151,6 +175,8 @@ async fn main() {
     let db_conn = db::init_db(&config.db_folder).await;
 
     let web_client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .expect("Failed to create reqwest client");
 

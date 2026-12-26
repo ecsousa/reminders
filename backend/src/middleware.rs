@@ -34,20 +34,24 @@ pub fn has_api_key_header(headers: &HeaderMap) -> bool {
 }
 
 pub fn extract_api_key_header(headers: &HeaderMap) -> Option<String> {
-    if let Some(val) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-    {
-        if let Some(token) = val
-            .strip_prefix("Bearer ")
-            .or_else(|| val.strip_prefix("bearer "))
-        {
-            return Some(token.trim().to_string());
+    if let Some(raw_auth) = headers.get(header::AUTHORIZATION) {
+        let Ok(val) = raw_auth.to_str() else {
+            return Some(String::new());
+        };
+        let trimmed = val.trim();
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        if let (Some(scheme), Some(token)) = (parts.next(), parts.next()) {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                return Some(token.trim().to_string());
+            }
         }
         return Some(String::new());
     }
-    if let Some(val) = headers.get("x-api-key").and_then(|h| h.to_str().ok()) {
-        return Some(val.trim().to_string());
+    if let Some(raw_key) = headers.get("x-api-key") {
+        return match raw_key.to_str() {
+            Ok(val) => Some(val.trim().to_string()),
+            Err(_) => Some(String::new()),
+        };
     }
     None
 }
@@ -180,6 +184,63 @@ pub async fn web_api_auth_middleware(
     next.run(req).await
 }
 
+fn is_static_subresource_path(path: &str) -> bool {
+    if path == "/favicon.ico" || path == "/robots.txt" || path == "/manifest.json" {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    [
+        ".ico",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".svg",
+        ".webp",
+        ".css",
+        ".js",
+        ".mjs",
+        ".map",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".webmanifest",
+        ".json",
+        ".xml",
+        ".txt",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn is_browser_document_navigation(req: &Request) -> bool {
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return false;
+    }
+    if is_static_subresource_path(req.uri().path()) {
+        return false;
+    }
+    if let Some(dest) = req
+        .headers()
+        .get("sec-fetch-dest")
+        .and_then(|h| h.to_str().ok())
+    {
+        return dest.trim().eq_ignore_ascii_case("document");
+    }
+    if let Some(accept) = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|h| h.to_str().ok())
+    {
+        let lower = accept.to_ascii_lowercase();
+        if !lower.contains("text/html") && !lower.contains("*/*") {
+            return false;
+        }
+    }
+    true
+}
+
 pub async fn spa_auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -193,12 +254,16 @@ pub async fn spa_auth_middleware(
         return next.run(req).await;
     }
 
+    if !is_browser_document_navigation(&req) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
     let return_to = req.uri().path_and_query().map(|pq| pq.as_str().to_string());
 
     oidc::start_oidc_login(&state, req.headers(), return_to.as_deref()).await
 }
 
-fn sanitize_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+pub(crate) fn sanitize_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
         .map(|(k, v)| {
