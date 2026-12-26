@@ -1,30 +1,83 @@
 # Reminders
 
-A full-stack web application for creating, managing, and triggering scheduled notifications via Apprise. Built with a Rust (Axum) backend and a React + Bootstrap frontend.
+A full-stack web application for creating, managing, and triggering scheduled notifications via Apprise or webhooks. Built with a Rust (Axum) backend and a React + TypeScript + Bootstrap frontend.
 
 ## Features
 
 - **Personal Reminders**: Create, list, and delete your reminders.
-- **Apprise Integration**: Send notifications to hundreds of services using the Apprise API.
-- **Authentication**: Gate-kept by an Authentik proxy in production (via `X-authentik-username` / `X-authentik-name` headers) or standard dev fallbacks.
-- **SQLite Database**: Self-contained local database, making it extremely easy to deploy.
+- **Native OIDC Authentication**: Authorization Code Flow with PKCE (`S256`), encrypted `HttpOnly` session cookies, automatic redirect to your identity provider (e.g. Authentik), and clean `APP_PROFILE=dev` local bypass.
+- **Per-User Config Page (`/config`)**: Auto-provisioned personal API key (view, copy, rotate) and per-user notification URL stored in SQLite.
+- **Scoped Reminder Triggering**: Trigger pending reminders per user with `PUT /api/trigger-reminders` using an API key (`Authorization: Bearer <key>` or `X-API-Key: <key>`) or an authenticated web session.
+- **MCP Server (`/mcp`)**: Streamable HTTP MCP endpoint with OAuth 2.0 / 2.1 support.
+- **SQLite Database**: Self-contained local database (`reminders.db3`), easy to deploy.
 
 ## Project Structure
 
-- `backend/`: Rust application built with `axum`, `tokio`, and `rusqlite`.
+- `backend/`: Rust application built with `axum`, `tokio`, `rusqlite`, `ring`, and `jsonwebtoken`.
 - `frontend/`: React + TypeScript SPA packed with Webpack and styled with Bootstrap.
 
 ## Configuration
 
-The application can be configured via environment variables:
+### Environment Variables
 
-- `APP_PROFILE`: Set to `dev` to bypass Authentik headers and use dummy credentials (default: `prod`).
-- `DB_FOLDER`: Directory where the SQLite database (`reminders.db3`) will be stored (default: `.`).
-- `APPRISE_ENDPOINT`: The URL of your Apprise instance to trigger notifications (default: `http://localhost:8000/notify`).
-- `DEV_USERNAME`: Override the default username in the `dev` profile (default: `dev_user`).
-- `DEV_NAME`: Override the default name in the `dev` profile (default: `Dev User`).
-- `PORT`: The port the backend server listens on (default: `8080`).
-- `CONFIG_FILE`: Path to the YAML configuration file containing MCP keys (default: `/data/config.yaml`).
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `APP_PROFILE` | No | `prod` | Set to `dev` to bypass OIDC and use `DEV_USERNAME`/`DEV_NAME`. |
+| `OIDC_ISSUER_URL` | Yes (`prod`) | — | Base OIDC issuer URL (e.g. `https://auth.example.com/application/o/reminders/`). Trailing slash is normalized automatically. |
+| `OIDC_CLIENT_ID` | Yes (`prod`) | — | OIDC client ID registered in your IdP. |
+| `OIDC_CLIENT_SECRET` | No | — | OIDC client secret. Omit for PKCE-only public clients. |
+| `SESSION_SECRET` | Yes (`prod`) | Dev fallback in `dev` | Secret (minimum 32 characters) used via HKDF-SHA256 to encrypt session/transaction cookies and stored user API keys. |
+| `APP_BASE_URL` | No | `config.yaml` `base_url` or request headers | Public base URL of the app (e.g. `https://reminders.example.com`). |
+| `OIDC_REDIRECT_URI` | No | `{base_url}/auth/callback` | Explicit OIDC callback URI. |
+| `OIDC_SCOPES` | No | `openid profile email` | Space-separated OIDC scopes. |
+| `OIDC_USERNAME_CLAIM` | No | `preferred_username` | Claim used as the user's unique username. |
+| `OIDC_NAME_CLAIM` | No | `name` | Claim used as the user's display name (falls back to username). |
+| `SESSION_TTL_SECONDS` | No | `86400` | Session cookie lifetime in seconds. |
+| `COOKIE_SECURE` | No | Auto (`true` for `https://`) | Explicitly force `Secure` cookie attribute (`true`/`false`). |
+| `DEV_USERNAME` | No | `dev_user` | Username used when `APP_PROFILE=dev`. |
+| `DEV_NAME` | No | `Dev User` | Display name used when `APP_PROFILE=dev`. |
+| `DB_FOLDER` | No | `.` | Directory where `reminders.db3` is stored. |
+| `PORT` | No | `8080` | Port the backend listens on. |
+| `CONFIG_FILE` | No | `/data/config.yaml` | Path to YAML configuration for MCP keys and optional `base_url`/`redirect_url`. |
+
+### Authentik OIDC Setup
+
+1. In Authentik, create a new **OAuth2/OpenID Provider**:
+   - **Client type**: Confidential (with `OIDC_CLIENT_SECRET`) or Public (PKCE-only, omit `OIDC_CLIENT_SECRET`).
+   - **Redirect URIs**: `https://reminders.example.com/auth/callback`
+   - **Signing Key**: Select an RS256/ES256/EdDSA signing key.
+   - **Scopes**: `openid`, `profile`, `email`.
+2. Create an **Application** linked to that provider (for example slug `reminders`).
+3. Set `OIDC_ISSUER_URL=https://auth.example.com/application/o/reminders/`, `OIDC_CLIENT_ID`, optional `OIDC_CLIENT_SECRET`, and a random 32+ character `SESSION_SECRET`.
+4. Unauthenticated visits to `/` or `/config` redirect directly to Authentik; after sign-in, users are returned to the app with an encrypted `HttpOnly` session cookie.
+
+## Per-User Config & Triggering Reminders
+
+Open the **Config** tab (`/config`) in the web UI to:
+
+1. **View or rotate your API key**: A personal key (`rem_...`) is automatically provisioned on first visit. Rotating it immediately invalidates the old key.
+2. **Set your Notification URL**: Enter the full Apprise or webhook endpoint (for example `http://apprise:8000/notify/your-key`). Private/Docker hostnames over `http://` or `https://` are supported.
+
+### Triggering Pending Reminders (`PUT /api/trigger-reminders`)
+
+Use your personal API key from cron or any automation tool:
+
+```bash
+curl -X PUT \
+  -H "Authorization: Bearer rem_your_api_key" \
+  https://reminders.example.com/api/trigger-reminders
+```
+
+`X-API-Key: rem_your_api_key` is also accepted.
+
+- Only the reminders belonging to the API key's owner are fetched and posted as JSON `{"body": "...", "title": "Reminder"}` directly to that user's saved `notification_url`.
+- Successfully sent reminders are deleted; failed deliveries remain pending.
+- Returns `200 OK` with `{"triggered": <n>, "failed": <m>}`, or `400 Bad Request` if the user has not configured a `notification_url`.
+- API keys are scoped strictly to `PUT /api/trigger-reminders` and are rejected on `/api/reminders`, `/api/config`, and `/api/user-info`.
+
+### Health Check
+
+`GET /healthz` returns `200 OK` (`ok`) without authentication.
 
 ## MCP Server (`/mcp`)
 
@@ -54,7 +107,7 @@ When connecting from Gemini (or another MCP client), provide:
 ### Backend
 
 1. Navigate to `backend/`.
-2. Run using Cargo, specifying the `dev` profile to inject dummy authentication credentials for local testing:
+2. Run using Cargo with the `dev` profile (no OIDC env vars or `SESSION_SECRET` required):
    ```bash
    APP_PROFILE=dev cargo run
    ```
@@ -66,14 +119,12 @@ When connecting from Gemini (or another MCP client), provide:
    ```bash
    npm install
    ```
-3. Start the dev server (proxies `/api` to port `8080`):
+3. Start the dev server (proxies `/api` and `/auth` to port `8080`):
    ```bash
    npm start
    ```
 
 ## Building and Running Locally
-
-You can build the complete application (frontend assets bundled to be served by the backend binary).
 
 ### Prerequisites
 - Node.js (18+)
@@ -89,40 +140,36 @@ You can build the complete application (frontend assets bundled to be served by 
    cd ..
    ```
 
-2. **Copy Frontend Assets to Backend `public/` Directory:**
+2. **Copy Frontend Assets to `public/`:**
    ```bash
    mkdir -p public
    cp -r frontend/dist/* public/
    ```
-   *Note: When running the backend binary, it looks for a `public/` directory in its current working directory to serve the frontend.*
+   *Note: When running the backend binary, it serves static files from `./public/` in its working directory.*
 
 3. **Build the Backend Binary:**
    ```bash
-   cd backend
-   cargo build --release
-   cd ..
+   cargo build --release --manifest-path backend/Cargo.toml
    ```
 
 ### Running the Application
 
-Run the compiled binary from the project root (so it can find the `public/` directory), specifying the required environment variables:
-
 ```bash
-DB_FOLDER=./data APPRISE_ENDPOINT=http://localhost:8000/notify ./backend/target/release/reminders-backend
+DB_FOLDER=./data \
+OIDC_ISSUER_URL=https://auth.example.com/application/o/reminders/ \
+OIDC_CLIENT_ID=reminders \
+SESSION_SECRET="$(openssl rand -hex 32)" \
+APP_BASE_URL=https://reminders.example.com \
+./backend/target/release/reminders-backend
 ```
-
-The application will be accessible at `http://localhost:8080`.
 
 ## Docker Deployment
 
 The official Docker image is hosted at GitHub Container Registry: `ghcr.io/ecsousa/reminders`.
 
-### Using Docker Compose (Recommended)
-
-Create a `docker-compose.yml` file:
+### Using Docker Compose
 
 ```yaml
-version: '3.8'
 services:
   reminders:
     image: ghcr.io/ecsousa/reminders:main
@@ -130,7 +177,11 @@ services:
       - "8080:8080"
     environment:
       - DB_FOLDER=/data
-      - APPRISE_ENDPOINT=http://apprise:8000/notify
+      - APP_BASE_URL=https://reminders.example.com
+      - OIDC_ISSUER_URL=https://auth.example.com/application/o/reminders/
+      - OIDC_CLIENT_ID=reminders
+      - OIDC_CLIENT_SECRET=your-client-secret
+      - SESSION_SECRET=replace-with-at-least-32-random-characters
     volumes:
       - ./data:/data
     restart: unless-stopped
@@ -138,5 +189,5 @@ services:
 
 Run with:
 ```bash
-docker-compose up -d
+docker compose up -d
 ```

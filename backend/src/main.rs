@@ -1,9 +1,13 @@
 mod config;
+mod crypto;
 mod db;
 mod handlers;
 mod mcp;
 mod middleware;
 mod models;
+mod oidc;
+#[cfg(test)]
+mod tests;
 
 use axum::{
     middleware as axum_middleware,
@@ -19,20 +23,35 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Config;
 use crate::handlers::AppState;
+use crate::oidc::OidcClient;
 
 pub fn build_app(app_state: Arc<AppState>) -> Router {
-    let config = app_state.config.clone();
-
-    let api_routes = Router::new()
+    let web_api_routes = Router::new()
         .route("/user-info", get(handlers::get_user_info))
         .route(
             "/reminders",
             post(handlers::create_reminder).get(handlers::get_reminders),
         )
         .route("/reminders/{id}", delete(handlers::delete_reminder))
-        .route("/trigger-reminders", put(handlers::trigger_reminders))
-        .layer(axum_middleware::from_fn(middleware::auth_middleware))
-        .layer(axum::extract::Extension(config));
+        .route(
+            "/config",
+            get(handlers::get_config).put(handlers::update_config),
+        )
+        .route("/config/rotate-api-key", post(handlers::rotate_api_key))
+        .layer(axum_middleware::from_fn_with_state(
+            app_state.clone(),
+            middleware::web_api_auth_middleware,
+        ));
+
+    let api_routes = Router::new()
+        .merge(web_api_routes)
+        .route("/trigger-reminders", put(handlers::trigger_reminders));
+
+    let auth_routes = Router::new()
+        .route("/auth/login", get(oidc::auth_login))
+        .route("/auth/callback", get(oidc::auth_callback))
+        .route("/auth/logout", post(oidc::auth_logout))
+        .route("/healthz", get(oidc::healthz));
 
     let mcp_routes = Router::new()
         .route(
@@ -94,11 +113,19 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
         .layer(CorsLayer::permissive());
 
     let static_dir = ServeDir::new("public").not_found_service(ServeFile::new("public/index.html"));
+    let spa_service =
+        Router::new()
+            .fallback_service(static_dir)
+            .layer(axum_middleware::from_fn_with_state(
+                app_state.clone(),
+                middleware::spa_auth_middleware,
+            ));
 
     Router::new()
         .nest("/api", api_routes)
+        .merge(auth_routes)
         .merge(mcp_routes)
-        .fallback_service(static_dir)
+        .fallback_service(spa_service)
         .with_state(app_state)
         .layer(axum_middleware::from_fn(middleware::request_logger))
         .layer(TraceLayer::new_for_http())
@@ -115,6 +142,11 @@ async fn main() {
         .init();
 
     let config = Config::from_env();
+    if let Err(err) = config.validate() {
+        tracing::error!("Configuration error: {}", err);
+        eprintln!("Configuration error: {}", err);
+        std::process::exit(1);
+    }
 
     let db_conn = db::init_db(&config.db_folder).await;
 
@@ -126,6 +158,7 @@ async fn main() {
         db: db_conn,
         config: config.clone(),
         web_client,
+        oidc: Arc::new(OidcClient::new()),
     });
 
     let app = build_app(app_state);

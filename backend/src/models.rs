@@ -54,8 +54,37 @@ pub struct RemindersResponse {
     pub reminders: Vec<Reminder>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct UserInfoResponse {
     pub username: String,
     pub name: String,
+    pub auth_mode: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserConfigRow {
+    pub username: String,
+    pub api_key_encrypted: String,
+    pub notification_url: Option<String>,
+    pub api_key_last_used_time: Option<NaiveDateTime>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UserConfigResponse {
+    pub api_key: Option<String>,
+    #[serde(with = "date_format")]
+    pub api_key_last_used_time: Option<NaiveDateTime>,
+    pub notification_url: Option<String>,
+    pub needs_rotation: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateConfigRequest {
+    pub notification_url: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TriggerRemindersResponse {
+    pub triggered: usize,
+    pub failed: usize,
 }

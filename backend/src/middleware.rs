@@ -1,57 +1,224 @@
-use crate::config::Config;
-use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
+use axum::{
+    extract::{Request, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+use std::sync::Arc;
+use url::Url;
 
-#[derive(Clone)]
+use crate::{config::Config, handlers::AppState, oidc};
+
+#[derive(Clone, Debug)]
 pub struct UserInfo {
     pub username: String,
     pub name: String,
+    pub auth_mode: String,
 }
 
-pub async fn auth_middleware(mut req: Request, next: Next) -> Result<Response, StatusCode> {
-    let config = req
-        .extensions()
-        .get::<Config>()
-        .expect("Config not found in extensions")
-        .clone();
+pub fn unauthorized_json_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "unauthorized",
+            "login_url": "/auth/login"
+        })),
+    )
+        .into_response()
+}
 
-    if config.profile == "dev" {
-        req.extensions_mut().insert(UserInfo {
-            username: config.dev_username.clone(),
-            name: config.dev_name.clone(),
-        });
-        return Ok(next.run(req).await);
+pub fn has_api_key_header(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-api-key") || headers.contains_key(header::AUTHORIZATION)
+}
+
+pub fn extract_api_key_header(headers: &HeaderMap) -> Option<String> {
+    if let Some(val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+    {
+        if let Some(token) = val
+            .strip_prefix("Bearer ")
+            .or_else(|| val.strip_prefix("bearer "))
+        {
+            return Some(token.trim().to_string());
+        }
+        return Some(String::new());
+    }
+    if let Some(val) = headers.get("x-api-key").and_then(|h| h.to_str().ok()) {
+        return Some(val.trim().to_string());
+    }
+    None
+}
+
+fn origin_of_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    match parsed.port() {
+        Some(port) if port != default_port => Some(format!("{}://{}:{}", scheme, host, port)),
+        _ => Some(format!("{}://{}", scheme, host)),
+    }
+}
+
+pub fn verify_csrf(config: &Config, headers: &HeaderMap) -> bool {
+    let mut allowed_origins = Vec::new();
+    if let Some(base_origin) = origin_of_url(&config.resolve_base_url(headers)) {
+        allowed_origins.push(base_origin);
     }
 
-    let username = req
-        .headers()
-        .get("X-authentik-username")
+    if let Some(host) = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
         .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
+        .and_then(|h| h.split(',').next())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.split(',').next())
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| p == "http" || p == "https");
 
-    let name = req
-        .headers()
-        .get("X-authentik-name")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
-
-    if let (Some(u), Some(n)) = (username, name) {
-        if !u.is_empty() && !n.is_empty() {
-            req.extensions_mut().insert(UserInfo {
-                username: u,
-                name: n,
-            });
-            return Ok(next.run(req).await);
+        if let Some(p) = proto {
+            if let Some(o) = origin_of_url(&format!("{}://{}", p, host)) {
+                if !allowed_origins.contains(&o) {
+                    allowed_origins.push(o);
+                }
+            }
+        } else {
+            for p in ["http", "https"] {
+                if let Some(o) = origin_of_url(&format!("{}://{}", p, host)) {
+                    if !allowed_origins.contains(&o) {
+                        allowed_origins.push(o);
+                    }
+                }
+            }
         }
     }
 
-    tracing::warn!("Unauthorized request missing X-authentik headers");
-    Err(StatusCode::UNAUTHORIZED)
+    if let Some(origin_hdr) = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) {
+        if let Some(req_origin) = origin_of_url(origin_hdr.trim()) {
+            return allowed_origins
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&req_origin));
+        }
+        return false;
+    }
+
+    if let Some(sec_fetch) = headers
+        .get("sec-fetch-site")
+        .and_then(|h| h.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+    {
+        return sec_fetch == "same-origin";
+    }
+
+    if let Some(referer) = headers.get(header::REFERER).and_then(|h| h.to_str().ok()) {
+        if let Some(ref_origin) = origin_of_url(referer.trim()) {
+            return allowed_origins
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&ref_origin));
+        }
+        return false;
+    }
+
+    false
+}
+
+fn is_mutating_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    )
+}
+
+pub async fn web_api_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    // Reject API key headers on web-only API routes (/api/user-info, /api/reminders*, /api/config*)
+    if has_api_key_header(req.headers()) {
+        return unauthorized_json_response();
+    }
+
+    if state.config.is_dev() {
+        req.extensions_mut().insert(UserInfo {
+            username: state.config.dev_username.clone(),
+            name: state.config.dev_name.clone(),
+            auth_mode: "dev".to_string(),
+        });
+        return next.run(req).await;
+    }
+
+    let Some(session) = oidc::read_session_cookie(&state.config, req.headers()) else {
+        return unauthorized_json_response();
+    };
+
+    if is_mutating_method(req.method()) && !verify_csrf(&state.config, req.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "csrf_failed" })),
+        )
+            .into_response();
+    }
+
+    req.extensions_mut().insert(UserInfo {
+        username: session.username,
+        name: session.name,
+        auth_mode: "oidc".to_string(),
+    });
+
+    next.run(req).await
+}
+
+pub async fn spa_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if state.config.is_dev() {
+        return next.run(req).await;
+    }
+
+    if oidc::read_session_cookie(&state.config, req.headers()).is_some() {
+        return next.run(req).await;
+    }
+
+    let return_to = req.uri().path_and_query().map(|pq| pq.as_str().to_string());
+
+    oidc::start_oidc_login(&state, req.headers(), return_to.as_deref()).await
+}
+
+fn sanitize_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let name = k.as_str().to_ascii_lowercase();
+            let val = if matches!(
+                name.as_str(),
+                "cookie" | "set-cookie" | "authorization" | "x-api-key" | "proxy-authorization"
+            ) {
+                "[REDACTED]".to_string()
+            } else {
+                v.to_str().unwrap_or("[binary]").to_string()
+            };
+            (k.as_str().to_string(), val)
+        })
+        .collect()
 }
 
 pub async fn request_logger(req: Request, next: Next) -> Response {
     let method = req.method().clone();
-    let uri = req.uri().clone();
-    let path = uri.path();
+    let path = req.uri().path().to_string();
     let is_oauth_or_mcp = path.starts_with("/mcp")
         || path.starts_with("/.well-known")
         || path.starts_with("/oauth")
@@ -63,8 +230,8 @@ pub async fn request_logger(req: Request, next: Next) -> Response {
         tracing::info!(
             "Incoming request: {} {} (headers: {:?})",
             method,
-            uri,
-            req.headers()
+            path,
+            sanitize_headers(req.headers())
         );
     }
 
@@ -74,9 +241,9 @@ pub async fn request_logger(req: Request, next: Next) -> Response {
         tracing::info!(
             "Outgoing response for {} {}: status={} (headers: {:?})",
             method,
-            uri,
+            path,
             resp.status(),
-            resp.headers()
+            sanitize_headers(resp.headers())
         );
     }
 

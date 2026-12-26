@@ -1084,8 +1084,6 @@ mod tests {
 
         let config = Config {
             db_folder: ".".to_string(),
-            apprise_url: "http://localhost:8000/notify".to_string(),
-            apprise_tag_prefix: "reminders".to_string(),
             dev_username: "dev_user".to_string(),
             dev_name: "Dev User".to_string(),
             port: 8080,
@@ -1094,12 +1092,24 @@ mod tests {
             base_url: Some("https://reminders.example.com".to_string()),
             redirect_url: Some("https://gemini.google.com/callback".to_string()),
             mcp_keys,
+            app_base_url: None,
+            oidc_issuer_url: Some("https://idp.example.com/application/o/reminders/".to_string()),
+            oidc_client_id: Some("reminders-client".to_string()),
+            oidc_client_secret: None,
+            oidc_redirect_uri: None,
+            oidc_scopes: "openid profile email".to_string(),
+            oidc_username_claim: "preferred_username".to_string(),
+            oidc_name_claim: "name".to_string(),
+            session_secret: Some("0123456789abcdef0123456789abcdef".to_string()),
+            session_ttl_seconds: 86400,
+            cookie_secure: None,
         };
 
         Arc::new(AppState {
             db: conn,
             config,
             web_client: reqwest::Client::new(),
+            oidc: Arc::new(crate::oidc::OidcClient::new()),
         })
     }
 

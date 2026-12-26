@@ -41,7 +41,7 @@ module.exports = (env, argv) => ({
     hot: true,
     proxy: [
       {
-        context: ['/api'],
+        context: ['/api', '/auth'],
         target: 'http://localhost:8080'
       }
     ]
