@@ -21,8 +21,12 @@ use crate::{
     config::Config,
     crypto, db,
     handlers::AppState,
-    models::{Reminder, TriggerRemindersResponse, UserConfigResponse, UserInfoResponse},
+    migrations,
+    models::{
+        Reminder, TriggerRemindersResponse, TriggerType, UserConfigResponse, UserInfoResponse,
+    },
     oidc::{self, OidcClient, OIDC_TX_COOKIE_NAME, SESSION_COOKIE_NAME},
+    schedule, scheduler,
 };
 
 #[derive(Clone)]
@@ -162,10 +166,6 @@ fn make_config(profile: &str, issuer: Option<String>, secret: Option<String>) ->
         dev_name: "Dev User".to_string(),
         port: 8080,
         profile: profile.to_string(),
-        config_file: "/nonexistent/config.yaml".to_string(),
-        base_url: None,
-        redirect_url: None,
-        mcp_keys: HashMap::new(),
         app_base_url: Some("https://reminders.example.com".to_string()),
         oidc_issuer_url: issuer,
         oidc_client_id: Some("reminders-client".to_string()),
@@ -177,6 +177,21 @@ fn make_config(profile: &str, issuer: Option<String>, secret: Option<String>) ->
         session_secret: secret,
         session_ttl_seconds: 86400,
         cookie_secure: None,
+    }
+}
+
+fn new_webhook_reminder(username: &str, message: &str) -> Reminder {
+    Reminder {
+        id: None,
+        username: Some(username.to_string()),
+        created_time: None,
+        reminder_message: message.to_string(),
+        trigger_type: TriggerType::Webhook,
+        trigger_at: None,
+        recurrence_time: None,
+        recurrence_days: None,
+        next_trigger_at: None,
+        last_triggered_at: None,
     }
 }
 
@@ -1095,28 +1110,12 @@ async fn test_scoped_trigger_reminders_isolation_and_api_key_endpoint_restrictio
         .unwrap();
 
     // Seed reminders for both alice and bob
-    db::save_reminder(
-        &state.db,
-        Reminder {
-            id: None,
-            username: Some("alice".to_string()),
-            created_time: None,
-            reminder_message: "Alice task 1".to_string(),
-        },
-    )
-    .await
-    .unwrap();
-    db::save_reminder(
-        &state.db,
-        Reminder {
-            id: None,
-            username: Some("bob".to_string()),
-            created_time: None,
-            reminder_message: "Bob secret task".to_string(),
-        },
-    )
-    .await
-    .unwrap();
+    db::save_reminder(&state.db, new_webhook_reminder("alice", "Alice task 1"))
+        .await
+        .unwrap();
+    db::save_reminder(&state.db, new_webhook_reminder("bob", "Bob secret task"))
+        .await
+        .unwrap();
 
     // 1. Trigger with unset notification_url -> 400 and alice's reminder remains untouched
     let unset_resp = app
@@ -1325,4 +1324,854 @@ async fn test_scoped_trigger_reminders_isolation_and_api_key_endpoint_restrictio
         .await
         .unwrap();
     assert_eq!(auth_404.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_migrations_fresh_legacy_idempotent_checksum_and_rollback() {
+    // 1. Fresh DB applies all migrations and is idempotent
+    let fresh = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+    db::init_schema_result(&fresh).await.unwrap();
+    db::init_schema_result(&fresh).await.unwrap();
+
+    let count: i64 = fresh
+        .call(|conn| {
+            let c: i64 =
+                conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))?;
+            Ok::<i64, rusqlite::Error>(c)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+
+    // 2. Legacy pre-migration DB (no schema_migrations table, existing rows)
+    let legacy = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+    legacy
+        .call(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(32) NOT NULL,
+                    creation_time DATETIME NOT NULL,
+                    reminder_message TEXT NOT NULL
+                );
+                CREATE TABLE user_configs (
+                    username TEXT PRIMARY KEY,
+                    api_key_hash TEXT NOT NULL UNIQUE,
+                    api_key_encrypted TEXT NOT NULL,
+                    notification_url TEXT,
+                    created_time DATETIME NOT NULL,
+                    updated_time DATETIME NOT NULL,
+                    api_key_last_used_time DATETIME
+                );
+                INSERT INTO reminders (username, creation_time, reminder_message)
+                VALUES ('alice', '2026-12-20 10:00:00', 'Legacy reminder');
+                INSERT INTO user_configs (username, api_key_hash, api_key_encrypted, notification_url, created_time, updated_time)
+                VALUES ('alice', 'hash123', 'enc123', 'http://apprise:8000/notify/k', '2026-12-20 10:00:00', '2026-12-20 10:00:00');",
+            )?;
+            Ok::<(), rusqlite::Error>(())
+        })
+        .await
+        .unwrap();
+
+    db::init_schema_result(&legacy).await.unwrap();
+
+    let rems = db::find_all_by_username(&legacy, "alice".to_string())
+        .await
+        .unwrap();
+    assert_eq!(rems.len(), 1);
+    assert_eq!(rems[0].reminder_message, "Legacy reminder");
+    assert_eq!(rems[0].trigger_type, TriggerType::Webhook);
+    assert!(rems[0].trigger_at.is_none());
+
+    let cfg = db::get_user_config(&legacy, "alice".to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cfg.notification_url.as_deref(),
+        Some("http://apprise:8000/notify/k")
+    );
+    assert!(cfg.timezone.is_none());
+
+    // 3. Checksum mismatch fails fast
+    legacy
+        .call(|conn| {
+            conn.execute(
+                "UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1",
+                [],
+            )?;
+            Ok::<(), rusqlite::Error>(())
+        })
+        .await
+        .unwrap();
+    let err = db::init_schema_result(&legacy).await.unwrap_err();
+    assert!(err.contains("checksum mismatch"));
+
+    // 4. Failing migration rolls back transaction cleanly
+    let mut raw_conn = rusqlite::Connection::open_in_memory().unwrap();
+    let bad_migrations = [migrations::Migration {
+        version: 1,
+        name: "0001_bad",
+        sql: "CREATE TABLE temp_test (id INTEGER); INVALID SQL STATEMENT;",
+    }];
+    assert!(migrations::run_migrations_with(&mut raw_conn, &bad_migrations).is_err());
+    let applied_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(applied_count, 0);
+    let table_exists: i64 = raw_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='temp_test'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(table_exists, 0);
+}
+
+#[tokio::test]
+async fn test_update_reminder_validation_ownership_and_type_switching() {
+    let config = make_config(
+        "prod",
+        Some("https://idp.example.com/application/o/reminders/".to_string()),
+        Some("0123456789abcdef0123456789abcdef".to_string()),
+    );
+    let state = make_app_state(config.clone()).await;
+    let app = build_app(state.clone());
+
+    let alice_cookie = format!(
+        "{}={}",
+        SESSION_COOKIE_NAME,
+        oidc::build_session_cookie_value(&config, "alice".into(), "Alice".into(), None).unwrap()
+    );
+    let bob_cookie = format!(
+        "{}={}",
+        SESSION_COOKIE_NAME,
+        oidc::build_session_cookie_value(&config, "bob".into(), "Bob".into(), None).unwrap()
+    );
+
+    // Empty message rejected on POST /api/reminders
+    let empty_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/reminders")
+                .header(header::COOKIE, &alice_cookie)
+                .header(header::ORIGIN, "https://reminders.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"reminderMessage":"   "}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_create.status(), StatusCode::BAD_REQUEST);
+
+    // Create default webhook reminder for alice
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/reminders")
+                .header(header::COOKIE, &alice_cookie)
+                .header(header::ORIGIN, "https://reminders.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"reminderMessage":"Take out trash"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: Reminder = serde_json::from_slice(
+        &axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let rem_id = created.id.unwrap();
+    assert_eq!(created.trigger_type, TriggerType::Webhook);
+
+    // Cross-user PUT returns 404
+    let bob_edit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/reminders/{}", rem_id))
+                .header(header::COOKIE, &bob_cookie)
+                .header(header::ORIGIN, "https://reminders.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"reminder_message":"Hacked","trigger_type":"webhook"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_edit.status(), StatusCode::NOT_FOUND);
+
+    // Invalid inputs return 400
+    let bad_payloads = [
+        r#"{"reminder_message":"  ","trigger_type":"webhook"}"#,
+        r#"{"reminder_message":"Test","trigger_type":"scheduled"}"#,
+        r#"{"reminder_message":"Test","trigger_type":"webhook_not_before","trigger_at":"bad-ts"}"#,
+        r#"{"reminder_message":"Test","trigger_type":"recurring","recurrence_time":"25:00","recurrence_days":["mon"]}"#,
+        r#"{"reminder_message":"Test","trigger_type":"recurring","recurrence_time":"09:00","recurrence_days":[]}"#,
+        r#"{"reminder_message":"Test","trigger_type":"recurring","recurrence_time":"09:00","recurrence_days":["funday"]}"#,
+    ];
+    for body in bad_payloads {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/reminders/{}", rem_id))
+                    .header(header::COOKIE, &alice_cookie)
+                    .header(header::ORIGIN, "https://reminders.example.com")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={}", body);
+    }
+
+    // Switch to scheduled with RFC3339 seconds + offset -> normalized to UTC minute precision
+    let sched_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/reminders/{}", rem_id))
+                .header(header::COOKIE, &alice_cookie)
+                .header(header::ORIGIN, "https://reminders.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"reminder_message":"Trash night","trigger_type":"scheduled","trigger_at":"2026-12-28T20:30:45+02:00"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sched_resp.status(), StatusCode::OK);
+    let sched_rem: Reminder = serde_json::from_slice(
+        &axum::body::to_bytes(sched_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sched_rem.trigger_type, TriggerType::Scheduled);
+    assert_eq!(sched_rem.trigger_at.as_deref(), Some("2026-12-28T18:30Z"));
+    assert!(sched_rem.recurrence_time.is_none());
+    assert!(sched_rem.next_trigger_at.is_none());
+
+    // Switch to recurring -> clears trigger_at, normalizes days, computes next_trigger_at
+    let rec_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/reminders/{}", rem_id))
+                .header(header::COOKIE, &alice_cookie)
+                .header(header::ORIGIN, "https://reminders.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"reminder_message":"Weekly trash","trigger_type":"recurring","recurrence_time":"09:15","recurrence_days":["fri","mon","mon"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_resp.status(), StatusCode::OK);
+    let rec_rem: Reminder = serde_json::from_slice(
+        &axum::body::to_bytes(rec_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rec_rem.trigger_type, TriggerType::Recurring);
+    assert!(rec_rem.trigger_at.is_none());
+    assert_eq!(rec_rem.recurrence_time.as_deref(), Some("09:15"));
+    assert_eq!(
+        rec_rem.recurrence_days,
+        Some(vec!["mon".to_string(), "fri".to_string()])
+    );
+    assert!(rec_rem.next_trigger_at.is_some());
+
+    // Switch back to webhook -> clears all schedule columns
+    let back_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/reminders/{}", rem_id))
+                .header(header::COOKIE, &alice_cookie)
+                .header(header::ORIGIN, "https://reminders.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"reminder_message":"Back to webhook","trigger_type":"webhook"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(back_resp.status(), StatusCode::OK);
+    let back_rem: Reminder = serde_json::from_slice(
+        &axum::body::to_bytes(back_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(back_rem.trigger_type, TriggerType::Webhook);
+    assert!(back_rem.trigger_at.is_none());
+    assert!(back_rem.recurrence_time.is_none());
+    assert!(back_rem.recurrence_days.is_none());
+    assert!(back_rem.next_trigger_at.is_none());
+    assert!(back_rem.last_triggered_at.is_none());
+}
+
+#[tokio::test]
+async fn test_trigger_reminders_gating_and_config_partial_updates_and_tz_recalc() {
+    let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = recorded.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let notify_addr = listener.local_addr().unwrap();
+    let notify_router = Router::new().route(
+        "/notify/dev",
+        post(move |Json(body): Json<Value>| {
+            let rec = rec_clone.clone();
+            async move {
+                if let Some(msg) = body.get("body").and_then(|v| v.as_str()) {
+                    rec.lock().await.push(msg.to_string());
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, notify_router).await.unwrap();
+    });
+
+    let config = make_config("dev", None, None);
+    let state = make_app_state(config).await;
+    let app = build_app(state.clone());
+
+    // 1. Partial config update safety: set notification_url, then set timezone, then update notification_url
+    let hook_url = format!("http://{}/notify/dev", notify_addr);
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({ "notification_url": hook_url })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Invalid timezone rejected
+    let bad_tz = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"timezone":"Mars/Olympus_Mons"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tz.status(), StatusCode::BAD_REQUEST);
+
+    // Setting only timezone preserves notification_url
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"timezone":"Europe/Warsaw"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let cfg2: UserConfigResponse = serde_json::from_slice(
+        &axum::body::to_bytes(r2.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg2.notification_url.as_deref(), Some(hook_url.as_str()));
+    assert_eq!(cfg2.timezone.as_deref(), Some("Europe/Warsaw"));
+
+    // Updating only notification_url preserves timezone
+    let r3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({ "notification_url": hook_url })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let cfg3: UserConfigResponse = serde_json::from_slice(
+        &axum::body::to_bytes(r3.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg3.timezone.as_deref(), Some("Europe/Warsaw"));
+
+    // 2. Seed all 4 reminder types
+    let past =
+        schedule::format_utc_minute(schedule::now_utc_minute() - chrono::Duration::minutes(10));
+    let future =
+        schedule::format_utc_minute(schedule::now_utc_minute() + chrono::Duration::hours(2));
+
+    db::save_reminder(&state.db, new_webhook_reminder("dev_user", "Plain webhook"))
+        .await
+        .unwrap();
+    db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("dev_user".into()),
+            created_time: None,
+            reminder_message: "Due webhook_not_before".into(),
+            trigger_type: TriggerType::WebhookNotBefore,
+            trigger_at: Some(past.clone()),
+            recurrence_time: None,
+            recurrence_days: None,
+            next_trigger_at: None,
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("dev_user".into()),
+            created_time: None,
+            reminder_message: "Future webhook_not_before".into(),
+            trigger_type: TriggerType::WebhookNotBefore,
+            trigger_at: Some(future),
+            recurrence_time: None,
+            recurrence_days: None,
+            next_trigger_at: None,
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("dev_user".into()),
+            created_time: None,
+            reminder_message: "Due scheduled".into(),
+            trigger_type: TriggerType::Scheduled,
+            trigger_at: Some(past.clone()),
+            recurrence_time: None,
+            recurrence_days: None,
+            next_trigger_at: None,
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let rec_saved = db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("dev_user".into()),
+            created_time: None,
+            reminder_message: "Due recurring".into(),
+            trigger_type: TriggerType::Recurring,
+            trigger_at: None,
+            recurrence_time: Some("09:00".into()),
+            recurrence_days: Some(vec![
+                "mon".into(),
+                "tue".into(),
+                "wed".into(),
+                "thu".into(),
+                "fri".into(),
+                "sat".into(),
+                "sun".into(),
+            ]),
+            next_trigger_at: Some(past),
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // PUT /api/trigger-reminders should fire ONLY "Plain webhook" and "Due webhook_not_before"
+    let trig_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/trigger-reminders")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trig_resp.status(), StatusCode::OK);
+    let trig: TriggerRemindersResponse = serde_json::from_slice(
+        &axum::body::to_bytes(trig_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trig.triggered, 2);
+    assert_eq!(trig.failed, 0);
+
+    {
+        let msgs = recorded.lock().await;
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.contains(&"Plain webhook".to_string()));
+        assert!(msgs.contains(&"Due webhook_not_before".to_string()));
+    }
+
+    // Remaining reminders: Future webhook_not_before, Due scheduled, Due recurring
+    let remaining = db::find_all_by_username(&state.db, "dev_user".to_string())
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 3);
+
+    // 3. Updating timezone recalculates next_trigger_at for recurring reminders
+    let old_next = rec_saved.next_trigger_at.clone();
+    let tz_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"timezone":"America/New_York"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tz_resp.status(), StatusCode::OK);
+
+    let after_tz = db::find_all_by_username(&state.db, "dev_user".to_string())
+        .await
+        .unwrap();
+    let updated_rec = after_tz.into_iter().find(|r| r.id == rec_saved.id).unwrap();
+    assert_ne!(updated_rec.next_trigger_at, old_next);
+    // Expected next_trigger_at in America/New_York at 09:00 local (14:00Z in EST or 13:00Z in EDT)
+    let next_str = updated_rec.next_trigger_at.unwrap();
+    assert!(next_str.ends_with("T14:00Z") || next_str.ends_with("T13:00Z"));
+}
+
+#[tokio::test]
+async fn test_background_scheduler_scheduled_recurring_grace_window_failure_and_optimistic_edit() {
+    let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_mode: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    let rec_clone = recorded.clone();
+    let fail_clone = fail_mode.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let notify_addr = listener.local_addr().unwrap();
+    let notify_router = Router::new().route(
+        "/notify/alice",
+        post(move |Json(body): Json<Value>| {
+            let rec = rec_clone.clone();
+            let fail = fail_clone.clone();
+            async move {
+                if *fail.lock().await {
+                    return StatusCode::INTERNAL_SERVER_ERROR;
+                }
+                if let Some(msg) = body.get("body").and_then(|v| v.as_str()) {
+                    rec.lock().await.push(msg.to_string());
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, notify_router).await.unwrap();
+    });
+
+    let config = make_config("dev", None, None);
+    let state = make_app_state(config).await;
+
+    let hook_url = format!("http://{}/notify/alice", notify_addr);
+    db::update_user_config(
+        &state.db,
+        "alice".to_string(),
+        Some(Some(hook_url)),
+        Some(Some("UTC".to_string())),
+        "hash_a".to_string(),
+        "enc_a".to_string(),
+        schedule::parse_utc_minute("2026-12-27T09:00Z").unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Seed:
+    // 1. Due scheduled reminder (2026-12-27T08:00Z — late recovery still fires!)
+    let sched_due = db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("alice".into()),
+            created_time: None,
+            reminder_message: "Scheduled late recovery".into(),
+            trigger_type: TriggerType::Scheduled,
+            trigger_at: Some("2026-12-27T08:00Z".into()),
+            recurrence_time: None,
+            recurrence_days: None,
+            next_trigger_at: None,
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. Recurring reminder overdue by 10 minutes (<= 15m grace -> fires once and advances)
+    let rec_grace = db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("alice".into()),
+            created_time: None,
+            reminder_message: "Recurring within grace".into(),
+            trigger_type: TriggerType::Recurring,
+            trigger_at: None,
+            recurrence_time: Some("08:50".into()),
+            recurrence_days: Some(vec!["mon".into(), "sun".into()]),
+            next_trigger_at: Some("2026-12-27T08:50Z".into()),
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3. Recurring reminder overdue by 30 minutes (> 15m grace -> skips stale delivery, advances)
+    let rec_stale = db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("alice".into()),
+            created_time: None,
+            reminder_message: "Recurring stale".into(),
+            trigger_type: TriggerType::Recurring,
+            trigger_at: None,
+            recurrence_time: Some("08:30".into()),
+            recurrence_days: Some(vec!["mon".into(), "sun".into()]),
+            next_trigger_at: Some("2026-12-27T08:30Z".into()),
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 4. Plain webhook reminder (must be ignored by scheduler)
+    db::save_reminder(&state.db, new_webhook_reminder("alice", "Webhook ignored"))
+        .await
+        .unwrap();
+
+    // Tick at 2026-12-27T09:00Z (Sunday)
+    let now = schedule::parse_utc_minute("2026-12-27T09:00Z").unwrap();
+    let mut cooldowns = HashMap::new();
+    let report =
+        scheduler::run_scheduler_tick(&state.db, &state.web_client, now, &mut cooldowns).await;
+    assert_eq!(report.delivered, 2);
+    assert_eq!(report.skipped_stale, 1);
+    assert_eq!(report.failed, 0);
+
+    {
+        let msgs = recorded.lock().await;
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.contains(&"Scheduled late recovery".to_string()));
+        assert!(msgs.contains(&"Recurring within grace".to_string()));
+    }
+
+    let after = db::find_all_by_username(&state.db, "alice".to_string())
+        .await
+        .unwrap();
+    // Scheduled reminder deleted; webhook + 2 recurring remain
+    assert!(!after.iter().any(|r| r.id == sched_due.id));
+    assert_eq!(after.len(), 3);
+
+    let grace_after = after.iter().find(|r| r.id == rec_grace.id).unwrap();
+    assert_eq!(
+        grace_after.next_trigger_at.as_deref(),
+        Some("2026-12-28T08:50Z")
+    );
+    assert_eq!(
+        grace_after.last_triggered_at.as_deref(),
+        Some("2026-12-27T09:00Z")
+    );
+
+    let stale_after = after.iter().find(|r| r.id == rec_stale.id).unwrap();
+    assert_eq!(
+        stale_after.next_trigger_at.as_deref(),
+        Some("2026-12-28T08:30Z")
+    );
+    assert!(stale_after.last_triggered_at.is_none());
+
+    // Optimistic concurrency check: deleting a rescheduled reminder with old trigger_at does NOT delete it
+    let resched = db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("alice".into()),
+            created_time: None,
+            reminder_message: "Rescheduled mid-flight".into(),
+            trigger_type: TriggerType::Scheduled,
+            trigger_at: Some("2026-12-29T10:00Z".into()),
+            recurrence_time: None,
+            recurrence_days: None,
+            next_trigger_at: None,
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let deleted_stale_cond = db::delete_scheduled_if_unchanged(
+        &state.db,
+        resched.id.unwrap(),
+        "alice".to_string(),
+        "2026-12-27T09:00Z".to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted_stale_cond, 0);
+
+    // Failure & cooldown check
+    *fail_mode.lock().await = true;
+    let failing = db::save_reminder(
+        &state.db,
+        Reminder {
+            id: None,
+            username: Some("alice".into()),
+            created_time: None,
+            reminder_message: "Failing scheduled".into(),
+            trigger_type: TriggerType::Scheduled,
+            trigger_at: Some("2026-12-27T09:00Z".into()),
+            recurrence_time: None,
+            recurrence_days: None,
+            next_trigger_at: None,
+            last_triggered_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let fail_report =
+        scheduler::run_scheduler_tick(&state.db, &state.web_client, now, &mut cooldowns).await;
+    assert_eq!(fail_report.failed, 1);
+    assert!(db::find_all_by_username(&state.db, "alice".to_string())
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.id == failing.id));
+
+    // Next tick 1 minute later respects cooldown
+    let cooldown_report = scheduler::run_scheduler_tick(
+        &state.db,
+        &state.web_client,
+        now + chrono::Duration::minutes(1),
+        &mut cooldowns,
+    )
+    .await;
+    assert_eq!(cooldown_report.skipped_cooldown, 1);
+    assert_eq!(cooldown_report.failed, 0);
+}
+
+#[tokio::test]
+async fn test_mcp_and_oauth_routes_are_removed() {
+    let config = make_config(
+        "prod",
+        Some("https://idp.example.com/application/o/reminders/".to_string()),
+        Some("0123456789abcdef0123456789abcdef".to_string()),
+    );
+    let state = make_app_state(config.clone()).await;
+    let app = build_app(state);
+
+    let alice_cookie = format!(
+        "{}={}",
+        SESSION_COOKIE_NAME,
+        oidc::build_session_cookie_value(&config, "alice".into(), "Alice".into(), None).unwrap()
+    );
+
+    // Unauthenticated POST /mcp must NOT succeed or return MCP/OAuth headers
+    let mcp_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mcp_post.status(), StatusCode::UNAUTHORIZED);
+    assert!(mcp_post.headers().get(header::WWW_AUTHENTICATE).is_none());
+
+    // Removed OAuth metadata/token/register endpoints must NOT return 200 OK JSON
+    for (method, path) in [
+        (Method::GET, "/.well-known/oauth-protected-resource"),
+        (Method::GET, "/.well-known/oauth-authorization-server"),
+        (Method::GET, "/.well-known/openid-configuration"),
+        (Method::POST, "/oauth/token"),
+        (Method::POST, "/token"),
+        (Method::POST, "/oauth/register"),
+        (Method::POST, "/register"),
+        (Method::POST, "/oauth/authorize"),
+        (Method::POST, "/authorize"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .header(header::COOKIE, &alice_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            !ct.contains("application/json"),
+            "Removed route {} {} should not return OAuth/MCP JSON (got status={} ct={})",
+            method,
+            path,
+            resp.status(),
+            ct
+        );
+    }
 }

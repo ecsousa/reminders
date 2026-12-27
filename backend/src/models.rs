@@ -1,5 +1,5 @@
 use chrono::NaiveDateTime;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub mod date_format {
     use chrono::NaiveDateTime;
@@ -34,6 +34,43 @@ pub mod date_format {
     }
 }
 
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerType {
+    #[default]
+    Webhook,
+    WebhookNotBefore,
+    Scheduled,
+    Recurring,
+}
+
+impl TriggerType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TriggerType::Webhook => "webhook",
+            TriggerType::WebhookNotBefore => "webhook_not_before",
+            TriggerType::Scheduled => "scheduled",
+            TriggerType::Recurring => "recurring",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "webhook_not_before" => TriggerType::WebhookNotBefore,
+            "scheduled" => TriggerType::Scheduled,
+            "recurring" => TriggerType::Recurring,
+            _ => TriggerType::Webhook,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Reminder {
     pub id: Option<i64>,
@@ -41,12 +78,36 @@ pub struct Reminder {
     #[serde(with = "date_format", default)]
     pub created_time: Option<NaiveDateTime>,
     pub reminder_message: String,
+    #[serde(default)]
+    pub trigger_type: TriggerType,
+    #[serde(default)]
+    pub trigger_at: Option<String>,
+    #[serde(default)]
+    pub recurrence_time: Option<String>,
+    #[serde(default)]
+    pub recurrence_days: Option<Vec<String>>,
+    #[serde(default)]
+    pub next_trigger_at: Option<String>,
+    #[serde(default)]
+    pub last_triggered_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReminderCreateRequest {
     pub reminder_message: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReminderUpdateRequest {
+    pub reminder_message: String,
+    pub trigger_type: TriggerType,
+    #[serde(default)]
+    pub trigger_at: Option<String>,
+    #[serde(default)]
+    pub recurrence_time: Option<String>,
+    #[serde(default)]
+    pub recurrence_days: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +127,7 @@ pub struct UserConfigRow {
     pub username: String,
     pub api_key_encrypted: String,
     pub notification_url: Option<String>,
+    pub timezone: Option<String>,
     pub api_key_last_used_time: Option<NaiveDateTime>,
 }
 
@@ -75,12 +137,16 @@ pub struct UserConfigResponse {
     #[serde(with = "date_format")]
     pub api_key_last_used_time: Option<NaiveDateTime>,
     pub notification_url: Option<String>,
+    pub timezone: Option<String>,
     pub needs_rotation: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateConfigRequest {
-    pub notification_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub notification_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub timezone: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

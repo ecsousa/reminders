@@ -2,10 +2,12 @@ mod config;
 mod crypto;
 mod db;
 mod handlers;
-mod mcp;
 mod middleware;
+mod migrations;
 mod models;
 mod oidc;
+mod schedule;
+mod scheduler;
 #[cfg(test)]
 mod tests;
 
@@ -14,14 +16,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware as axum_middleware,
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use reqwest::Client;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-use tower_http::cors::CorsLayer;
+use tokio::sync::watch;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -47,7 +49,10 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
             "/reminders",
             post(handlers::create_reminder).get(handlers::get_reminders),
         )
-        .route("/reminders/{id}", delete(handlers::delete_reminder))
+        .route(
+            "/reminders/{id}",
+            put(handlers::update_reminder).delete(handlers::delete_reminder),
+        )
         .route(
             "/config",
             get(handlers::get_config).put(handlers::update_config),
@@ -69,65 +74,6 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
         .route("/auth/logout", post(oidc::auth_logout))
         .route("/healthz", get(oidc::healthz));
 
-    let mcp_routes = Router::new()
-        .route(
-            "/mcp",
-            post(mcp::handle_mcp_post)
-                .get(mcp::handle_mcp_get)
-                .delete(mcp::handle_mcp_delete),
-        )
-        .route(
-            "/.well-known/oauth-protected-resource",
-            get(mcp::oauth_protected_resource_metadata),
-        )
-        .route(
-            "/.well-known/oauth-protected-resource/mcp",
-            get(mcp::oauth_protected_resource_metadata),
-        )
-        .route(
-            "/mcp/.well-known/oauth-protected-resource",
-            get(mcp::oauth_protected_resource_metadata),
-        )
-        .route(
-            "/.well-known/oauth-authorization-server",
-            get(mcp::oauth_authorization_server_metadata),
-        )
-        .route(
-            "/.well-known/oauth-authorization-server/mcp",
-            get(mcp::oauth_authorization_server_metadata),
-        )
-        .route(
-            "/mcp/.well-known/oauth-authorization-server",
-            get(mcp::oauth_authorization_server_metadata),
-        )
-        .route(
-            "/.well-known/openid-configuration",
-            get(mcp::oauth_authorization_server_metadata),
-        )
-        .route(
-            "/mcp/.well-known/openid-configuration",
-            get(mcp::oauth_authorization_server_metadata),
-        )
-        .route(
-            "/mcp/oauth/authorize",
-            get(mcp::oauth_authorize).post(mcp::oauth_authorize),
-        )
-        .route(
-            "/oauth/authorize",
-            get(mcp::oauth_authorize).post(mcp::oauth_authorize),
-        )
-        .route(
-            "/authorize",
-            get(mcp::oauth_authorize).post(mcp::oauth_authorize),
-        )
-        .route("/mcp/oauth/token", post(mcp::oauth_token))
-        .route("/oauth/token", post(mcp::oauth_token))
-        .route("/token", post(mcp::oauth_token))
-        .route("/mcp/oauth/register", post(mcp::oauth_register))
-        .route("/oauth/register", post(mcp::oauth_register))
-        .route("/register", post(mcp::oauth_register))
-        .layer(CorsLayer::permissive());
-
     let static_dir = ServeDir::new("public").fallback(ServeFile::new("public/index.html"));
     let spa_service =
         Router::new()
@@ -140,10 +86,8 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
     Router::new()
         .nest("/api", api_routes)
         .merge(auth_routes)
-        .merge(mcp_routes)
         .fallback_service(spa_service)
         .with_state(app_state)
-        .layer(axum_middleware::from_fn(middleware::request_logger))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
                 tracing::info_span!(
@@ -153,6 +97,33 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
                 )
             }),
         )
+}
+
+async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
+    tracing::info!("Shutdown signal received, stopping background tasks");
+    let _ = shutdown_tx.send(true);
 }
 
 #[tokio::main]
@@ -187,10 +158,19 @@ async fn main() {
         oidc: Arc::new(OidcClient::new()),
     });
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let scheduler_handle =
+        scheduler::spawn_scheduler(app_state.clone(), Duration::from_secs(60), shutdown_rx);
+
     let app = build_app(app_state);
 
     let addr = format!("0.0.0.0:{}", config.port);
     tracing::info!("Listening on {}", addr);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+        .await
+        .unwrap();
+
+    let _ = scheduler_handle.await;
 }
