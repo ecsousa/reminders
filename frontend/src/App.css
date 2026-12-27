@@ -154,6 +154,89 @@ h1 {
   transform: rotate(90deg);
 }
 
+.btn-edit-circle {
+  border-radius: 50%;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s ease;
+  background: #667eea;
+  color: #fff;
+  border: none;
+}
+
+.btn-edit-circle:hover {
+  background: #5a67d8;
+  color: #fff;
+  transform: translateY(-1px);
+}
+
+.schedule-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: #495057;
+  background: rgba(102, 126, 234, 0.12);
+  padding: 2px 9px;
+  border-radius: 999px;
+}
+
+.modal-backdrop-custom {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 1050;
+}
+
+.modal-card-custom {
+  background: #ffffff;
+  border-radius: 20px;
+  padding: 24px 26px;
+  width: 100%;
+  max-width: 480px;
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.18);
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.modal-input {
+  border: 1px solid #dee2e6;
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 0.96rem;
+  background: #fff;
+}
+
+.modal-input:focus {
+  border-color: #667eea;
+  box-shadow: 0 0 0 0.2rem rgba(102, 126, 234, 0.15);
+}
+
+.weekday-toggle-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.weekday-btn {
+  border-radius: 10px;
+  padding: 6px 11px;
+  font-weight: 500;
+}
+
+.modal-action-btn {
+  padding: 8px 20px;
+  border-radius: 10px;
+}
+
 .config-card {
   background: rgba(255, 255, 255, 0.78);
   border-radius: 18px;

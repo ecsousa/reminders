@@ -4,11 +4,15 @@ This document contains architectural details, technical constraints, and convent
 
 ## Architecture
 
-- **Backend Stack**: Rust (edition 2021), Axum 0.8, Tokio, `reqwest` (rustls), `tokio-rusqlite` / `rusqlite` (bundled SQLite), `ring`, `jsonwebtoken`, `cookie`, `tower-http`, `tracing`.
+- **Backend Stack**: Rust (edition 2021), Axum 0.8, Tokio, `reqwest` (rustls), `tokio-rusqlite` / `rusqlite` (bundled SQLite), `chrono`, `chrono-tz`, `ring`, `jsonwebtoken`, `cookie`, `tower-http`, `tracing`.
 - **Frontend Stack**: React 19, TypeScript, Axios, Webpack 5 (custom `webpack.config.js`, no Vite/CRA), Bootstrap 5, Bootstrap Icons.
-- **Database**: SQLite 3 (`reminders.db3` in `DB_FOLDER`) initialized in `backend/src/db.rs` with two tables:
-  - `reminders` (`id`, `username`, `creation_time`, `reminder_message`)
-  - `user_configs` (`username`, `api_key_hash`, `api_key_encrypted`, `notification_url`, `created_time`, `updated_time`, `api_key_last_used_time`)
+- **Database & Migrations**: SQLite 3 (`reminders.db3` in `DB_FOLDER`) managed by a versioned migration runner in `backend/src/migrations.rs` with SQL files in `backend/migrations/` embedded via `include_str!` and tracked in `schema_migrations` with SHA-256 checksums:
+  - `reminders` (`id`, `username`, `creation_time`, `reminder_message`, `trigger_type`, `trigger_at`, `recurrence_time`, `recurrence_days`, `next_trigger_at`, `last_triggered_at`)
+  - `user_configs` (`username`, `api_key_hash`, `api_key_encrypted`, `notification_url`, `timezone`, `created_time`, `updated_time`, `api_key_last_used_time`)
+- **Scheduling & Background Ticker**:
+  - Four `trigger_type` modes: `webhook` (default), `webhook_not_before`, `scheduled`, and `recurring`.
+  - Minute-precision canonical UTC timestamps (`YYYY-MM-DDTHH:MMZ`) for `trigger_at`, `next_trigger_at`, and `last_triggered_at`.
+  - Background Tokio scheduler (`backend/src/scheduler.rs`) ticks every 60 seconds with graceful shutdown, handling `scheduled` and `recurring` reminders with optimistic concurrency, DST-safe `chrono-tz` calculation (`backend/src/schedule.rs`), and a 15-minute overdue grace window for recurring reminders.
 - **Pure-Rust Crypto Constraint**: Do **not** introduce OpenSSL or C crypto dependencies. CI cross-compiles across `x86_64-linux`, `aarch64-linux` (via `cross`), `windows`, and `macos`. Stick to `ring`, `rustls`, and `jsonwebtoken` (with `ring`).
 
 ## Authentication & Security Design
@@ -27,11 +31,9 @@ This document contains architectural details, technical constraints, and convent
 - **Per-User API Keys & Scoped Triggering**:
   - `GET /api/config` auto-provisions a `rem_...` key stored as lowercase SHA-256 hex (`api_key_hash`) and AEAD-encrypted (`api_key_encrypted`, AAD bound to `username`, separate HKDF info label from cookies).
   - API keys (`Authorization: Bearer <key>` or `X-API-Key: <key>`) are accepted **only** on `PUT /api/trigger-reminders` and rejected on `/api/reminders*`, `/api/config*`, and `/api/user-info`.
-  - `PUT /api/trigger-reminders` scopes strictly to the authenticated user (`db::find_all_by_username` and `db::delete_by_id_and_username`) and POSTs directly to that user's `notification_url`.
-- **MCP Server (`/mcp`)**:
-  - Streamable HTTP MCP endpoints and OAuth 2.0/2.1 routes (`/.well-known/*`, `/oauth/*`, `/authorize`, `/token`, `/register`) live in `backend/src/mcp.rs` and authenticate via `config.yaml` `mcp-keys`, independent of web OIDC cookies.
+  - `PUT /api/trigger-reminders` scopes strictly to the authenticated user's `webhook` and due `webhook_not_before` reminders and POSTs directly to that user's `notification_url`.
 - **Log Hygiene**:
-  - Never log `Cookie`, `Set-Cookie`, `Authorization`, `X-API-Key`, OIDC `code`, or secrets in `request_logger` or handlers.
+  - Never log `Cookie`, `Set-Cookie`, `Authorization`, `X-API-Key`, OIDC `code`, `notification_url`, or secrets in handlers or background tasks.
 
 ## Verification Commands
 

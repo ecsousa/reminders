@@ -16,10 +16,12 @@ use crate::{
     db,
     middleware::{self, UserInfo},
     models::{
-        Reminder, ReminderCreateRequest, RemindersResponse, TriggerRemindersResponse,
-        UpdateConfigRequest, UserConfigResponse, UserConfigRow, UserInfoResponse,
+        Reminder, ReminderCreateRequest, ReminderUpdateRequest, RemindersResponse,
+        TriggerRemindersResponse, TriggerType, UpdateConfigRequest, UserConfigResponse,
+        UserConfigRow, UserInfoResponse,
     },
     oidc::{self, OidcClient},
+    schedule, scheduler,
 };
 
 pub struct AppState {
@@ -41,21 +43,36 @@ pub async fn create_reminder(
     State(state): State<Arc<AppState>>,
     Extension(user_info): Extension<UserInfo>,
     Json(payload): Json<ReminderCreateRequest>,
-) -> Result<Json<Reminder>, StatusCode> {
+) -> Response {
+    let trimmed = payload.reminder_message.trim();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Reminder message cannot be empty" })),
+        )
+            .into_response();
+    }
+
     let reminder = Reminder {
         id: None,
         username: Some(user_info.username.clone()),
         created_time: None,
-        reminder_message: payload.reminder_message,
+        reminder_message: trimmed.to_string(),
+        trigger_type: TriggerType::Webhook,
+        trigger_at: None,
+        recurrence_time: None,
+        recurrence_days: None,
+        next_trigger_at: None,
+        last_triggered_at: None,
     };
 
     tracing::info!("User {} is creating a new reminder", user_info.username);
 
     match db::save_reminder(&state.db, reminder).await {
-        Ok(saved) => Ok(Json(saved)),
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
         Err(e) => {
             tracing::error!("Failed to save reminder: {}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }
@@ -69,6 +86,132 @@ pub async fn get_reminders(
         Err(e) => {
             tracing::error!("Failed to get reminders: {}", e);
             Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+pub async fn update_reminder(
+    State(state): State<Arc<AppState>>,
+    Extension(user_info): Extension<UserInfo>,
+    Path(id): Path<i64>,
+    Json(payload): Json<ReminderUpdateRequest>,
+) -> Response {
+    let trimmed_message = payload.reminder_message.trim();
+    if trimmed_message.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Reminder message cannot be empty" })),
+        )
+            .into_response();
+    }
+
+    let (trigger_at, recurrence_time, recurrence_days, next_trigger_at) = match payload.trigger_type
+    {
+        TriggerType::Webhook => (None, None, None, None),
+        TriggerType::WebhookNotBefore | TriggerType::Scheduled => {
+            let Some(raw_trigger_at) = payload.trigger_at.as_deref() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "trigger_at is required for this trigger type" })),
+                )
+                    .into_response();
+            };
+            match schedule::normalize_utc_minute_str(raw_trigger_at) {
+                Ok(normalized) => (Some(normalized), None, None, None),
+                Err(msg) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+                        .into_response();
+                }
+            }
+        }
+        TriggerType::Recurring => {
+            let Some(raw_time) = payload.recurrence_time.as_deref() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "recurrence_time is required for recurring reminders" })),
+                )
+                    .into_response();
+            };
+            let (hour, minute) = match schedule::parse_recurrence_time(raw_time) {
+                Ok(hm) => hm,
+                Err(msg) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+                        .into_response();
+                }
+            };
+            let canonical_time = format!("{:02}:{:02}", hour, minute);
+
+            let Some(raw_days) = payload.recurrence_days.as_deref() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "recurrence_days is required for recurring reminders" })),
+                )
+                    .into_response();
+            };
+            let normalized_days = match schedule::normalize_recurrence_days(raw_days) {
+                Ok(d) => d,
+                Err(msg) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+                        .into_response();
+                }
+            };
+
+            let user_tz = match db::get_user_config(&state.db, user_info.username.clone()).await {
+                Ok(cfg) => schedule::resolve_user_timezone(
+                    cfg.as_ref().and_then(|c| c.timezone.as_deref()),
+                ),
+                Err(e) => {
+                    tracing::error!("Failed to load user timezone: {}", e);
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+
+            let next_dt = match schedule::compute_next_trigger_at(
+                &canonical_time,
+                &normalized_days,
+                user_tz,
+                schedule::now_utc_minute(),
+            ) {
+                Ok(dt) => dt,
+                Err(msg) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+                        .into_response();
+                }
+            };
+
+            (
+                None,
+                Some(canonical_time),
+                Some(normalized_days),
+                Some(schedule::format_utc_minute(next_dt)),
+            )
+        }
+    };
+
+    tracing::info!("User {} is updating reminder {}", user_info.username, id);
+
+    match db::update_reminder(
+        &state.db,
+        id,
+        user_info.username,
+        trimmed_message.to_string(),
+        payload.trigger_type,
+        trigger_at,
+        recurrence_time,
+        recurrence_days,
+        next_trigger_at,
+    )
+    .await
+    {
+        Ok(Some(updated)) => (StatusCode::OK, Json(updated)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Reminder not found" })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!("Failed to update reminder {}: {}", id, e);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }
@@ -118,6 +261,7 @@ fn row_to_config_response(config: &Config, row: UserConfigRow) -> UserConfigResp
         api_key: decrypted,
         api_key_last_used_time: row.api_key_last_used_time,
         notification_url: row.notification_url,
+        timezone: row.timezone,
         needs_rotation,
     }
 }
@@ -192,16 +336,41 @@ fn validate_notification_url(raw: Option<String>) -> Result<Option<String>, Stri
     Ok(Some(trimmed.to_string()))
 }
 
+fn validate_optional_timezone(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let tz = schedule::validate_timezone(trimmed)?;
+    Ok(Some(tz.name().to_string()))
+}
+
 pub async fn update_config(
     State(state): State<Arc<AppState>>,
     Extension(user_info): Extension<UserInfo>,
     Json(payload): Json<UpdateConfigRequest>,
 ) -> Response {
-    let validated_url = match validate_notification_url(payload.notification_url) {
-        Ok(u) => u,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
-        }
+    let notification_url_patch = match payload.notification_url {
+        Some(raw) => match validate_notification_url(raw) {
+            Ok(validated) => Some(validated),
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+            }
+        },
+        None => None,
+    };
+
+    let timezone_patch = match payload.timezone {
+        Some(raw) => match validate_optional_timezone(raw) {
+            Ok(validated) => Some(validated),
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+            }
+        },
+        None => None,
     };
 
     let (fallback_hash, fallback_encrypted) =
@@ -213,12 +382,14 @@ pub async fn update_config(
             }
         };
 
-    match db::update_user_notification_url(
+    match db::update_user_config(
         &state.db,
         user_info.username.clone(),
-        validated_url,
+        notification_url_patch,
+        timezone_patch,
         fallback_hash,
         fallback_encrypted,
+        schedule::now_utc_minute(),
     )
     .await
     {
@@ -295,47 +466,29 @@ pub async fn trigger_reminders(State(state): State<Arc<AppState>>, headers: Head
             .into_response();
     };
 
-    tracing::info!("Triggering pending reminders for user {}", username);
+    tracing::info!("Triggering pending webhook reminders for user {}", username);
 
-    let reminders = match db::find_all_by_username(&state.db, username.clone()).await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("Failed to fetch reminders to trigger: {}", e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
+    let now_utc_str = schedule::format_utc_minute(schedule::now_utc_minute());
+    let reminders =
+        match db::find_due_webhook_reminders(&state.db, username.clone(), now_utc_str).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("Failed to fetch reminders to trigger: {}", e);
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
 
     let mut triggered = 0usize;
     let mut failed = 0usize;
 
     for reminder in reminders {
         if let Some(id) = reminder.id {
-            let payload = json!({
-                "body": reminder.reminder_message,
-                "title": "Reminder"
-            });
-
-            let mut success = false;
-            for attempt in 1..=3 {
-                let req = state
-                    .web_client
-                    .post(&notification_url)
-                    .json(&payload)
-                    .send()
-                    .await;
-
-                match req {
-                    Ok(resp) if resp.status().is_success() => {
-                        success = true;
-                        break;
-                    }
-                    _ => {
-                        if attempt < 3 {
-                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        }
-                    }
-                }
-            }
+            let success = scheduler::send_apprise_notification(
+                &state.web_client,
+                &notification_url,
+                &reminder.reminder_message,
+            )
+            .await;
 
             if success {
                 triggered += 1;

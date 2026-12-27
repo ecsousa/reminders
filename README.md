@@ -1,19 +1,23 @@
 # Reminders
 
-A full-stack web application for creating, managing, and triggering scheduled notifications via Apprise or webhooks. Built with a Rust (Axum) backend and a React + TypeScript + Bootstrap frontend.
+A full-stack web application for creating, scheduling, and triggering personal notifications via Apprise or webhooks. Built with a Rust (Axum) backend and a React + TypeScript + Bootstrap frontend.
 
 ## Features
 
-- **Personal Reminders**: Create, list, and delete your reminders.
+- **Flexible Reminder Scheduling**:
+  - **When I get home (`webhook`)**: Default quick-add reminders triggered via `PUT /api/trigger-reminders`.
+  - **When I get home, not before (`webhook_not_before`)**: Triggered via `PUT /api/trigger-reminders` only once the configured date/time has passed.
+  - **Specific date & time (`scheduled`)**: One-shot reminder delivered automatically by the background scheduler.
+  - **Recurring (`recurring`)**: Repeating reminder on chosen weekdays and local time, evaluated in your configured IANA timezone with DST handling.
 - **Native OIDC Authentication**: Authorization Code Flow with PKCE (`S256`), encrypted `HttpOnly` session cookies, automatic redirect to your identity provider (e.g. Authentik), and clean `APP_PROFILE=dev` local bypass.
-- **Per-User Config Page (`/config`)**: Auto-provisioned personal API key (view, copy, rotate) and per-user notification URL stored in SQLite.
-- **Scoped Reminder Triggering**: Trigger pending reminders per user with `PUT /api/trigger-reminders` using an API key (`Authorization: Bearer <key>` or `X-API-Key: <key>`) or an authenticated web session.
-- **MCP Server (`/mcp`)**: Streamable HTTP MCP endpoint with OAuth 2.0 / 2.1 support.
-- **SQLite Database**: Self-contained local database (`reminders.db3`), easy to deploy.
+- **Per-User Config Page (`/config`)**: Auto-provisioned personal API key (view, copy, rotate), per-user notification URL, and IANA timezone selector (with automatic browser detection).
+- **Scoped Reminder Triggering**: Trigger pending webhook reminders per user with `PUT /api/trigger-reminders` using an API key (`Authorization: Bearer <key>` or `X-API-Key: <key>`) or an authenticated web session.
+- **Versioned SQLite Migrations**: Self-contained local SQLite database (`reminders.db3`) with transactional, checksum-verified migrations.
 
 ## Project Structure
 
-- `backend/`: Rust application built with `axum`, `tokio`, `rusqlite`, `ring`, and `jsonwebtoken`.
+- `backend/`: Rust application built with `axum`, `tokio`, `rusqlite`, `chrono-tz`, `ring`, and `jsonwebtoken`.
+- `backend/migrations/`: Ordered SQL migrations embedded at compile time.
 - `frontend/`: React + TypeScript SPA packed with Webpack and styled with Bootstrap.
 
 ## Configuration
@@ -27,7 +31,7 @@ A full-stack web application for creating, managing, and triggering scheduled no
 | `OIDC_CLIENT_ID` | Yes (`prod`) | — | OIDC client ID registered in your IdP. |
 | `OIDC_CLIENT_SECRET` | No | — | OIDC client secret. Omit for PKCE-only public clients. |
 | `SESSION_SECRET` | Yes (`prod`) | Dev fallback in `dev` | Secret (minimum 32 characters) used via HKDF-SHA256 to encrypt session/transaction cookies and stored user API keys. |
-| `APP_BASE_URL` | No | `config.yaml` `base_url` or request headers | Public base URL of the app (e.g. `https://reminders.example.com`). |
+| `APP_BASE_URL` | No | Request headers | Public base URL of the app (e.g. `https://reminders.example.com`). |
 | `OIDC_REDIRECT_URI` | No | `{base_url}/auth/callback` | Explicit OIDC callback URI. |
 | `OIDC_SCOPES` | No | `openid profile email` | Space-separated OIDC scopes. |
 | `OIDC_USERNAME_CLAIM` | No | `preferred_username` | Claim used as the user's unique username. |
@@ -38,7 +42,6 @@ A full-stack web application for creating, managing, and triggering scheduled no
 | `DEV_NAME` | No | `Dev User` | Display name used when `APP_PROFILE=dev`. |
 | `DB_FOLDER` | No | `.` | Directory where `reminders.db3` is stored. |
 | `PORT` | No | `8080` | Port the backend listens on. |
-| `CONFIG_FILE` | No | `/data/config.yaml` | Path to YAML configuration for MCP keys and optional `base_url`/`redirect_url`. |
 
 ### Authentik OIDC Setup
 
@@ -57,10 +60,11 @@ Open the **Config** tab (`/config`) in the web UI to:
 
 1. **View or rotate your API key**: A personal key (`rem_...`) is automatically provisioned on first visit. Rotating it immediately invalidates the old key.
 2. **Set your Notification URL**: Enter the full Apprise or webhook endpoint (for example `http://apprise:8000/notify/your-key`). Private/Docker hostnames over `http://` or `https://` are supported.
+3. **Choose your Timezone**: Set your IANA timezone (auto-detected from your browser on first login) so scheduled and recurring reminders fire at the right local time.
 
-### Triggering Pending Reminders (`PUT /api/trigger-reminders`)
+### Triggering Pending Webhook Reminders (`PUT /api/trigger-reminders`)
 
-Use your personal API key from cron or any automation tool:
+Use your personal API key from cron or home-automation webhooks:
 
 ```bash
 curl -X PUT \
@@ -70,37 +74,15 @@ curl -X PUT \
 
 `X-API-Key: rem_your_api_key` is also accepted.
 
-- Only the reminders belonging to the API key's owner are fetched and posted as JSON `{"body": "...", "title": "Reminder"}` directly to that user's saved `notification_url`.
+- Only the user's `webhook` reminders and due `webhook_not_before` reminders are posted as JSON `{"body": "...", "title": "Reminder"}` directly to that user's saved `notification_url`.
+- `scheduled` and `recurring` reminders are handled automatically by the background scheduler (every 60 seconds) and are not triggered by this endpoint.
 - Successfully sent reminders are deleted; failed deliveries remain pending.
 - Returns `200 OK` with `{"triggered": <n>, "failed": <m>}`, or `400 Bad Request` if the user has not configured a `notification_url`.
-- API keys are scoped strictly to `PUT /api/trigger-reminders` and are rejected on `/api/reminders`, `/api/config`, and `/api/user-info`.
+- API keys are scoped strictly to `PUT /api/trigger-reminders` and are rejected on `/api/reminders*`, `/api/config*`, and `/api/user-info`.
 
 ### Health Check
 
 `GET /healthz` returns `200 OK` (`ok`) without authentication.
-
-## MCP Server (`/mcp`)
-
-The application exposes a Model Context Protocol (MCP) server at `/mcp` (Streamable HTTP transport) with OAuth 2.0 / 2.1 authentication.
-
-### Exposed Tools
-- `create_reminder`: Create a new reminder for the authenticated user (`reminder_message`).
-- `list_reminders`: List existing pending reminders for the authenticated user.
-
-### Authentication (`config.yaml`)
-Configure the base URL, OAuth redirect URL, and user credentials in the YAML file pointed to by `CONFIG_FILE` (defaults to `/data/config.yaml`):
-
-```yaml
-base_url: https://reminders.example.com
-redirect_url: https://oauth-redirect.googleusercontent.com/r/...
-mcp-keys:
-  - dudu=someSuperSecretKey
-```
-
-When connecting from Gemini (or another MCP client), provide:
-- **MCP Server URL**: `https://your-app-link.com/mcp`
-- **OAuth Client ID**: the username (e.g. `dudu`)
-- **OAuth Client Secret**: the corresponding secret key (e.g. `someSuperSecretKey`)
 
 ## Local Development
 
