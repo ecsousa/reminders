@@ -1492,6 +1492,43 @@ async fn test_update_reminder_validation_ownership_and_type_switching() {
     let rem_id = created.id.unwrap();
     assert_eq!(created.trigger_type, TriggerType::Webhook);
 
+    // API key rejected on PUT /api/reminders/{id} (401)
+    let api_key_edit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/reminders/{}", rem_id))
+                .header(header::AUTHORIZATION, "Bearer rem_some_key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"reminder_message":"Via key","trigger_type":"webhook"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_key_edit.status(), StatusCode::UNAUTHORIZED);
+
+    // Cross-origin CSRF rejected on PUT /api/reminders/{id} (403)
+    let csrf_edit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/reminders/{}", rem_id))
+                .header(header::COOKIE, &alice_cookie)
+                .header(header::ORIGIN, "https://evil.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"reminder_message":"CSRF","trigger_type":"webhook"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf_edit.status(), StatusCode::FORBIDDEN);
+
     // Cross-user PUT returns 404
     let bob_edit = app
         .clone()
@@ -1516,6 +1553,8 @@ async fn test_update_reminder_validation_ownership_and_type_switching() {
         r#"{"reminder_message":"  ","trigger_type":"webhook"}"#,
         r#"{"reminder_message":"Test","trigger_type":"scheduled"}"#,
         r#"{"reminder_message":"Test","trigger_type":"webhook_not_before","trigger_at":"bad-ts"}"#,
+        r#"{"reminder_message":"Test","trigger_type":"scheduled","trigger_at":"+10000-01-01T00:00Z"}"#,
+        r#"{"reminder_message":"Test","trigger_type":"scheduled","trigger_at":"-0001-01-01T00:00Z"}"#,
         r#"{"reminder_message":"Test","trigger_type":"recurring","recurrence_time":"25:00","recurrence_days":["mon"]}"#,
         r#"{"reminder_message":"Test","trigger_type":"recurring","recurrence_time":"09:00","recurrence_days":[]}"#,
         r#"{"reminder_message":"Test","trigger_type":"recurring","recurrence_time":"09:00","recurrence_days":["funday"]}"#,

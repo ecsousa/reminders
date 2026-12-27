@@ -32,29 +32,36 @@ pub fn format_utc_minute(dt: DateTime<Utc>) -> String {
 }
 
 /// Parses canonical `YYYY-MM-DDTHH:MMZ` or RFC 3339 / ISO-8601 strings with timezone offset,
-/// normalizing to UTC minute precision.
+/// normalizing to UTC minute precision and enforcing a 4-digit year (`1970..=9999`) so
+/// lexicographical SQLite timestamp comparisons remain exact.
 pub fn parse_utc_minute(raw: &str) -> Result<DateTime<Utc>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Timestamp cannot be empty".to_string());
     }
 
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, UTC_MINUTE_FORMAT) {
-        return Ok(truncate_to_minute(Utc.from_utc_datetime(&ndt)));
+    let parsed = if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, UTC_MINUTE_FORMAT) {
+        Some(truncate_to_minute(Utc.from_utc_datetime(&ndt)))
+    } else if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        Some(truncate_to_minute(dt.with_timezone(&Utc)))
+    } else if let Ok(dt) = DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M%:z") {
+        Some(truncate_to_minute(dt.with_timezone(&Utc)))
+    } else {
+        None
+    };
+
+    let Some(dt) = parsed else {
+        return Err(format!(
+            "Invalid timestamp '{}'; expected YYYY-MM-DDTHH:MMZ or RFC 3339 format",
+            trimmed
+        ));
+    };
+
+    if !(1970..=9999).contains(&dt.year()) {
+        return Err("Timestamp year must be between 1970 and 9999".to_string());
     }
 
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(truncate_to_minute(dt.with_timezone(&Utc)));
-    }
-
-    if let Ok(dt) = DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M%:z") {
-        return Ok(truncate_to_minute(dt.with_timezone(&Utc)));
-    }
-
-    Err(format!(
-        "Invalid timestamp '{}'; expected YYYY-MM-DDTHH:MMZ or RFC 3339 format",
-        trimmed
-    ))
+    Ok(dt)
 }
 
 pub fn normalize_utc_minute_str(raw: &str) -> Result<String, String> {
@@ -239,7 +246,18 @@ mod tests {
             normalize_utc_minute_str("2026-12-27T20:30:59+02:00").unwrap(),
             "2026-12-27T18:30Z"
         );
+        assert_eq!(
+            normalize_utc_minute_str("1970-01-01T00:00Z").unwrap(),
+            "1970-01-01T00:00Z"
+        );
+        assert_eq!(
+            normalize_utc_minute_str("9999-12-31T23:59Z").unwrap(),
+            "9999-12-31T23:59Z"
+        );
         assert!(normalize_utc_minute_str("not-a-date").is_err());
+        assert!(normalize_utc_minute_str("+10000-01-01T00:00Z").is_err());
+        assert!(normalize_utc_minute_str("-0001-01-01T00:00Z").is_err());
+        assert!(normalize_utc_minute_str("1969-12-31T23:59Z").is_err());
     }
 
     #[test]

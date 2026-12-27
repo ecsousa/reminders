@@ -109,6 +109,7 @@ const App: React.FC = () => {
 
   const redirectingToLoginRef = useRef(false);
   const autoSavedTzRef = useRef(false);
+  const initialConfigRouteLoadRef = useRef(true);
 
   const supportedTimezones = useMemo(() => getSupportedTimezones(), []);
   const activeTimezone = config?.timezone || 'UTC';
@@ -211,10 +212,15 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (route === 'config') {
-      fetchConfig();
+      if (initialConfigRouteLoadRef.current) {
+        initialConfigRouteLoadRef.current = false;
+      } else {
+        fetchConfig();
+      }
       setUrlFeedback(null);
       setTimezoneFeedback(null);
     } else {
+      initialConfigRouteLoadRef.current = false;
       fetchReminders();
     }
   }, [route, fetchConfig, fetchReminders]);
