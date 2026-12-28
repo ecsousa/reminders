@@ -594,20 +594,19 @@ const App: React.FC = () => {
               {reminders.map((reminder) => {
                 const scheduleBadge = formatScheduleBadge(reminder, activeTimezone);
                 return (
-                  <li
-                    key={reminder.id}
-                    className="reminder-item"
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setEditingReminder(reminder)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setEditingReminder(reminder);
-                      }
-                    }}
-                  >
-                    <div className="reminder-main">
+                  <li key={reminder.id} className="reminder-item">
+                    <div
+                      className="reminder-main"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setEditingReminder(reminder)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setEditingReminder(reminder);
+                        }
+                      }}
+                    >
                       <div className="reminder-title-row">
                         <span className="reminder-title">{reminder.reminder_message}</span>
                         {scheduleBadge && (
@@ -630,12 +629,9 @@ const App: React.FC = () => {
                     <button
                       type="button"
                       className="btn-delete-row"
-                      aria-label="Delete reminder"
+                      aria-label={`Delete reminder: ${reminder.reminder_message}`}
                       title="Delete reminder"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openDeleteConfirm(reminder, false);
-                      }}
+                      onClick={() => openDeleteConfirm(reminder, false)}
                     >
                       <TrashIcon size={16} />
                     </button>
