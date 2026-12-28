@@ -5,7 +5,7 @@ This document contains architectural details, technical constraints, and convent
 ## Architecture
 
 - **Backend Stack**: Rust (edition 2021), Axum 0.8, Tokio, `reqwest` (rustls), `tokio-rusqlite` / `rusqlite` (bundled SQLite), `chrono`, `chrono-tz`, `ring`, `jsonwebtoken`, `cookie`, `tower-http`, `tracing`.
-- **Frontend Stack**: React 19, TypeScript, Axios, Webpack 5 (custom `webpack.config.js`, no Vite/CRA), Bootstrap 5, Bootstrap Icons.
+- **Frontend Stack**: React 19, TypeScript, Axios, Webpack 5 (custom `webpack.config.js`, no Vite/CRA), custom CSS design tokens (light/dark with `prefers-color-scheme` + manual toggle), inline SVGs.
 - **Database & Migrations**: SQLite 3 (`reminders.db3` in `DB_FOLDER`) managed by a versioned migration runner in `backend/src/migrations.rs` with SQL files in `backend/migrations/` embedded via `include_str!` and tracked in `schema_migrations` with SHA-256 checksums:
   - `reminders` (`id`, `username`, `creation_time`, `reminder_message`, `trigger_type`, `trigger_at`, `recurrence_time`, `recurrence_days`, `next_trigger_at`, `last_triggered_at`)
   - `user_configs` (`username`, `api_key_hash`, `api_key_encrypted`, `notification_url`, `timezone`, `created_time`, `updated_time`, `api_key_last_used_time`)

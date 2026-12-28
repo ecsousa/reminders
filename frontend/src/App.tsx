@@ -4,11 +4,33 @@ import EditReminderModal, {
   type ReminderItem,
   type ReminderUpdatePayload,
 } from './EditReminderModal';
+import ConfirmModal from './ConfirmModal';
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  ClockIcon,
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
+  GearIcon,
+  HomeIcon,
+  MoonIcon,
+  RepeatIcon,
+  SunIcon,
+  TrashIcon,
+} from './Icons';
 import {
   detectBrowserTimezone,
   formatUtcForDisplay,
   getSupportedTimezones,
 } from './timezone';
+import {
+  applyThemeAttribute,
+  getEffectiveTheme,
+  saveThemePreference,
+  subscribeToSystemTheme,
+  type ThemeMode,
+} from './theme';
 
 interface UserInfo {
   username: string;
@@ -76,13 +98,29 @@ const formatScheduleBadge = (reminder: ReminderItem, timeZone: string): string |
   }
 };
 
+const formatReminderCount = (count: number): string => {
+  if (count === 0) return 'No reminders';
+  if (count === 1) return '1 reminder';
+  return `${count} reminders`;
+};
+
 const App: React.FC = () => {
+  const [theme, setTheme] = useState<ThemeMode>(() => getEffectiveTheme());
   const [route, setRoute] = useState<ActiveRoute>(() => getRouteFromPath(window.location.pathname));
   const [userInfo, setUserInfo] = useState<UserInfo | null>(null);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [newMessage, setNewMessage] = useState('');
-  const [selectedReminderId, setSelectedReminderId] = useState<number | null>(null);
+  const [addingReminder, setAddingReminder] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
   const [editingReminder, setEditingReminder] = useState<ReminderItem | null>(null);
+
+  // Delete confirmation state
+  const [deleteTarget, setDeleteTarget] = useState<{
+    reminder: ReminderItem;
+    fromEditModal: boolean;
+  } | null>(null);
+  const [deletingReminder, setDeletingReminder] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Config page state
   const [config, setConfig] = useState<UserConfig | null>(null);
@@ -91,7 +129,9 @@ const App: React.FC = () => {
   const [showApiKey, setShowApiKey] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
+  const [rotateConfirmOpen, setRotateConfirmOpen] = useState(false);
   const [rotatingKey, setRotatingKey] = useState(false);
+  const [rotateError, setRotateError] = useState<string | null>(null);
 
   const [notificationUrl, setNotificationUrl] = useState('');
   const [savingUrl, setSavingUrl] = useState(false);
@@ -113,6 +153,19 @@ const App: React.FC = () => {
 
   const supportedTimezones = useMemo(() => getSupportedTimezones(), []);
   const activeTimezone = config?.timezone || 'UTC';
+
+  useEffect(() => {
+    applyThemeAttribute(theme);
+    return subscribeToSystemTheme((nextTheme) => {
+      setTheme(nextTheme);
+    });
+  }, [theme]);
+
+  const handleToggleTheme = () => {
+    const next: ThemeMode = theme === 'dark' ? 'light' : 'dark';
+    saveThemePreference(next);
+    setTheme(next);
+  };
 
   useEffect(() => {
     const interceptorId = axios.interceptors.response.use(
@@ -227,13 +280,21 @@ const App: React.FC = () => {
 
   const handleAddReminder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newMessage.trim()) return;
+    const trimmed = newMessage.trim();
+    if (!trimmed || addingReminder) return;
+
+    setAddingReminder(true);
+    setAddError(null);
     try {
-      await axios.post('/api/reminders', { reminderMessage: newMessage });
+      await axios.post('/api/reminders', { reminderMessage: trimmed });
       setNewMessage('');
-      fetchReminders();
-    } catch (error) {
+      await fetchReminders();
+    } catch (error: any) {
       console.error('Error adding reminder:', error);
+      const serverMsg = error?.response?.data?.error;
+      setAddError(serverMsg || 'Failed to add reminder. Please try again.');
+    } finally {
+      setAddingReminder(false);
     }
   };
 
@@ -242,13 +303,35 @@ const App: React.FC = () => {
     await fetchReminders();
   };
 
-  const handleDeleteReminder = async (id: number) => {
+  const openDeleteConfirm = (reminder: ReminderItem, fromEditModal: boolean) => {
+    setDeleteError(null);
+    setDeleteTarget({ reminder, fromEditModal });
+  };
+
+  const handleCancelDelete = () => {
+    if (deletingReminder) return;
+    setDeleteTarget(null);
+    setDeleteError(null);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || deletingReminder) return;
+    setDeletingReminder(true);
+    setDeleteError(null);
     try {
-      await axios.delete(`/api/reminders/${id}`);
-      setSelectedReminderId(null);
-      fetchReminders();
-    } catch (error) {
+      await axios.delete(`/api/reminders/${deleteTarget.reminder.id}`);
+      const closeEdit = deleteTarget.fromEditModal;
+      setDeleteTarget(null);
+      if (closeEdit) {
+        setEditingReminder(null);
+      }
+      await fetchReminders();
+    } catch (error: any) {
       console.error('Error deleting reminder:', error);
+      const serverMsg = error?.response?.data?.error;
+      setDeleteError(serverMsg || 'Failed to delete reminder. Please try again.');
+    } finally {
+      setDeletingReminder(false);
     }
   };
 
@@ -299,21 +382,31 @@ const App: React.FC = () => {
     });
   };
 
-  const handleRotateApiKey = async () => {
-    const confirmed = window.confirm(
-      'Rotating your API key will immediately invalidate the previous key. Any automation using the old key will stop working until updated. Continue?'
-    );
-    if (!confirmed) return;
+  const handleOpenRotateConfirm = () => {
+    setRotateError(null);
+    setRotateConfirmOpen(true);
+  };
 
+  const handleCancelRotate = () => {
+    if (rotatingKey) return;
+    setRotateConfirmOpen(false);
+    setRotateError(null);
+  };
+
+  const handleConfirmRotateApiKey = async () => {
+    if (rotatingKey) return;
     setRotatingKey(true);
+    setRotateError(null);
     setConfigError(null);
     try {
       const response = await axios.post<UserConfig>('/api/config/rotate-api-key');
       setConfig(response.data);
       setShowApiKey(true);
-    } catch (error) {
+      setRotateConfirmOpen(false);
+    } catch (error: any) {
       console.error('Error rotating API key:', error);
-      setConfigError('Failed to rotate API key. Please try again.');
+      const serverMsg = error?.response?.data?.error;
+      setRotateError(serverMsg || 'Failed to rotate API key. Please try again.');
     } finally {
       setRotatingKey(false);
     }
@@ -407,130 +500,145 @@ const App: React.FC = () => {
     return supportedTimezones;
   }, [supportedTimezones, timezone]);
 
-  return (
-    <div className="container app-container">
-      <nav className="app-nav mb-4" aria-label="Primary navigation">
-        <div className="nav-tabs-group">
-          <button
-            type="button"
-            className={`nav-pill-btn ${route === 'reminders' ? 'active' : ''}`}
-            onClick={() => navigate('reminders')}
-          >
-            <i className="bi bi-bell me-1"></i>
-            Reminders
-          </button>
-          <button
-            type="button"
-            className={`nav-pill-btn ${route === 'config' ? 'active' : ''}`}
-            onClick={() => navigate('config')}
-          >
-            <i className="bi bi-sliders me-1"></i>
-            Config
-          </button>
-        </div>
+  const themeToggleLabel = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+  const remindersSubtitle = userInfo?.name
+    ? `${formatReminderCount(reminders.length)} · ${userInfo.name}`
+    : formatReminderCount(reminders.length);
 
-        {userInfo?.auth_mode === 'oidc' && (
-          <form method="POST" action="/auth/logout" className="m-0">
-            <button type="submit" className="btn btn-outline-secondary btn-sm logout-btn">
-              <i className="bi bi-box-arrow-right me-1"></i>
-              Logout
+  return (
+    <div className="page-shell">
+      <header className="page-header">
+        <div>
+          <h1>{route === 'reminders' ? 'Reminders' : 'Config'}</h1>
+          <p className="muted">
+            {route === 'reminders'
+              ? remindersSubtitle
+              : 'API access, notifications, and timezone'}
+          </p>
+        </div>
+        <div className="header-actions">
+          <button
+            type="button"
+            className="btn btn-secondary btn-icon"
+            onClick={handleToggleTheme}
+            aria-label={themeToggleLabel}
+            title={themeToggleLabel}
+          >
+            {theme === 'dark' ? <SunIcon size={18} /> : <MoonIcon size={18} />}
+          </button>
+          {route === 'reminders' ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-icon"
+              onClick={() => navigate('config')}
+              aria-label="Config"
+              title="Config"
+            >
+              <GearIcon size={18} />
             </button>
-          </form>
-        )}
-      </nav>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => navigate('reminders')}
+            >
+              Back
+            </button>
+          )}
+          {userInfo?.auth_mode === 'oidc' && (
+            <form method="POST" action="/auth/logout" className="logout-form">
+              <button type="submit" className="btn btn-secondary">
+                Logout
+              </button>
+            </form>
+          )}
+        </div>
+      </header>
 
       {route === 'reminders' ? (
         <>
-          <h1 className="mb-4 text-center">Reminders for {userInfo?.name || '...'}</h1>
-
-          <form onSubmit={handleAddReminder} className="mb-4">
-            <div className="input-group">
+          <div className="quick-add-bar">
+            <form onSubmit={handleAddReminder} className="quick-add-form">
               <input
                 type="text"
-                className="form-control"
-                placeholder="Create new reminder"
+                placeholder="Add a new reminder…"
+                aria-label="New reminder"
                 value={newMessage}
-                onChange={(e) => setNewMessage(e.target.value)}
+                onChange={(e) => {
+                  setNewMessage(e.target.value);
+                  if (addError) setAddError(null);
+                }}
+                disabled={addingReminder}
               />
-              <button className="btn btn-primary" type="submit" aria-label="Add reminder">
-                <i className="bi bi-plus-lg"></i>
+              <button
+                className="btn btn-primary"
+                type="submit"
+                disabled={!newMessage.trim() || addingReminder}
+              >
+                {addingReminder ? 'Adding…' : 'Add'}
               </button>
-            </div>
-          </form>
-
-          <ul className="list-group">
-            {reminders.map((reminder) => {
-              const scheduleBadge = formatScheduleBadge(reminder, activeTimezone);
-              return (
-                <li
-                  key={reminder.id}
-                  className={`list-group-item d-flex justify-content-between align-items-center reminder-item ${
-                    selectedReminderId === reminder.id ? 'active-item' : ''
-                  }`}
-                  onClick={() =>
-                    setSelectedReminderId(selectedReminderId === reminder.id ? null : reminder.id)
-                  }
-                  style={{ cursor: 'pointer' }}
-                >
-                  <div className="me-2">
-                    <span className="d-block fw-medium" style={{ fontSize: '1.1rem' }}>
-                      {reminder.reminder_message}
-                    </span>
-                    <small className="text-muted d-block">
-                      {new Date(reminder.created_time).toLocaleString()}
-                    </small>
-                    {scheduleBadge && (
-                      <span className="schedule-badge mt-1">
-                        <i
-                          className={`bi ${
-                            reminder.trigger_type === 'recurring'
-                              ? 'bi-arrow-repeat'
-                              : reminder.trigger_type === 'scheduled'
-                              ? 'bi-clock'
-                              : 'bi-house-check'
-                          } me-1`}
-                        ></i>
-                        {scheduleBadge}
-                      </span>
-                    )}
-                  </div>
-                  {selectedReminderId === reminder.id && (
-                    <div className="d-flex align-items-center gap-2 flex-shrink-0">
-                      <button
-                        type="button"
-                        className="btn btn-edit-circle btn-sm"
-                        aria-label="Edit reminder"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setEditingReminder(reminder);
-                        }}
-                      >
-                        <i className="bi bi-pencil-fill"></i>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        aria-label="Delete reminder"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteReminder(reminder.id);
-                        }}
-                      >
-                        <i className="bi bi-trash-fill"></i>
-                      </button>
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-          {reminders.length === 0 && (
-            <div className="text-center empty-state mt-5 mb-3">
-              <i className="bi bi-calendar-x" style={{ fontSize: '3rem', color: '#adb5bd' }}></i>
-              <p className="mt-2 text-muted" style={{ fontSize: '1.1rem' }}>
-                No reminders yet. Create one above!
+            </form>
+            {addError && (
+              <p className="inline-error" role="alert">
+                {addError}
               </p>
+            )}
+          </div>
+
+          {reminders.length === 0 ? (
+            <div className="card empty-state">
+              <p className="muted">No reminders yet. Add your first reminder above.</p>
             </div>
+          ) : (
+            <ul className="reminder-list">
+              {reminders.map((reminder) => {
+                const scheduleBadge = formatScheduleBadge(reminder, activeTimezone);
+                return (
+                  <li key={reminder.id} className="reminder-item">
+                    <div
+                      className="reminder-main"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setEditingReminder(reminder)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setEditingReminder(reminder);
+                        }
+                      }}
+                    >
+                      <div className="reminder-title-row">
+                        <span className="reminder-title">{reminder.reminder_message}</span>
+                        {scheduleBadge && (
+                          <span className="tag-badge">
+                            {reminder.trigger_type === 'recurring' ? (
+                              <RepeatIcon size={12} />
+                            ) : reminder.trigger_type === 'scheduled' ? (
+                              <ClockIcon size={12} />
+                            ) : (
+                              <HomeIcon size={12} />
+                            )}
+                            {scheduleBadge}
+                          </span>
+                        )}
+                      </div>
+                      <span className="reminder-meta">
+                        {new Date(reminder.created_time).toLocaleString()}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-delete-row"
+                      aria-label={`Delete reminder: ${reminder.reminder_message}`}
+                      title="Delete reminder"
+                      onClick={() => openDeleteConfirm(reminder, false)}
+                    >
+                      <TrashIcon size={16} />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
 
           {editingReminder && (
@@ -538,128 +646,141 @@ const App: React.FC = () => {
               reminder={editingReminder}
               activeTimezone={activeTimezone}
               hasNotificationUrl={Boolean(config?.notification_url?.trim())}
+              isDeleteConfirmOpen={Boolean(deleteTarget)}
               onSave={handleUpdateReminder}
+              onRequestDelete={(reminder) => openDeleteConfirm(reminder, true)}
               onClose={() => setEditingReminder(null)}
               onGoToConfig={() => navigate('config')}
             />
           )}
+
+          {deleteTarget && (
+            <ConfirmModal
+              title="Delete reminder?"
+              preview={deleteTarget.reminder.reminder_message}
+              description="This reminder will be permanently removed."
+              confirmLabel="Delete"
+              busyLabel="Deleting…"
+              destructive
+              busy={deletingReminder}
+              error={deleteError}
+              onConfirm={handleConfirmDelete}
+              onCancel={handleCancelDelete}
+            />
+          )}
         </>
       ) : (
-        <div className="config-page">
-          <h1 className="mb-4 text-center">Config</h1>
-
+        <div className="config-stack">
           {configError && (
-            <div className="alert alert-danger" role="alert">
+            <p className="error-banner" role="alert">
               {configError}
-            </div>
+            </p>
           )}
 
           {configLoading && !config ? (
-            <div className="text-center py-4 text-muted">Loading configuration...</div>
+            <div className="card">
+              <p className="muted">Loading…</p>
+            </div>
           ) : (
             <>
-              <section className="config-card mb-4">
-                <div className="d-flex justify-content-between align-items-center mb-2">
-                  <h2 className="config-card-title mb-0">
-                    <i className="bi bi-key me-2"></i>
-                    API Key
-                  </h2>
+              <section className="card config-card">
+                <div className="config-card-header">
+                  <h2>API Key</h2>
                   <button
                     type="button"
-                    className="btn btn-outline-danger btn-sm"
-                    onClick={handleRotateApiKey}
+                    className="btn btn-danger-outline btn-sm"
+                    onClick={handleOpenRotateConfirm}
                     disabled={rotatingKey}
                   >
-                    <i className="bi bi-arrow-repeat me-1"></i>
-                    {rotatingKey ? 'Rotating...' : 'Rotate API Key'}
+                    <RepeatIcon size={13} />
+                    {rotatingKey ? 'Rotating…' : 'Rotate API Key'}
                   </button>
                 </div>
 
-                <p className="text-muted small mb-3">
+                <p className="config-description">
                   Use this personal key to trigger your pending reminders from cron jobs or
                   automation.
                 </p>
 
                 {config?.needs_rotation && (
-                  <div className="alert alert-warning py-2 px-3 small" role="alert">
-                    <i className="bi bi-exclamation-triangle-fill me-2"></i>
-                    Your existing API key cannot be displayed because the server encryption secret
-                    changed. It still works for triggering reminders, or you can rotate it to
-                    generate a new viewable key.
+                  <div className="warning-message" role="alert">
+                    <AlertTriangleIcon size={16} />
+                    <span>
+                      Your existing API key cannot be displayed because the server encryption
+                      secret changed. It still works for triggering reminders, or you can rotate it
+                      to generate a new viewable key.
+                    </span>
                   </div>
                 )}
 
-                <div className="input-group mb-2 config-input-group">
-                  <input
-                    type={showApiKey ? 'text' : 'password'}
-                    className="form-control font-monospace config-key-input"
-                    value={config?.api_key ?? ''}
-                    placeholder={config?.needs_rotation ? 'Unavailable — rotate key to view' : ''}
-                    readOnly
-                    aria-label="API Key"
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-outline-secondary"
-                    onClick={() => setShowApiKey((prev) => !prev)}
-                    disabled={!config?.api_key}
-                    title={showApiKey ? 'Hide API key' : 'Show API key'}
-                  >
-                    <i className={`bi ${showApiKey ? 'bi-eye-slash' : 'bi-eye'}`}></i>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-outline-secondary"
-                    onClick={handleCopyKey}
-                    disabled={!config?.api_key}
-                  >
-                    <i className={`bi ${copiedKey ? 'bi-check2' : 'bi-clipboard'} me-1`}></i>
-                    {copiedKey ? 'Copied' : 'Copy'}
-                  </button>
+                <div className="field">
+                  <div className="api-key-row">
+                    <input
+                      type={showApiKey ? 'text' : 'password'}
+                      className="mono-input"
+                      value={config?.api_key ?? ''}
+                      placeholder={
+                        config?.needs_rotation ? 'Unavailable — rotate key to view' : ''
+                      }
+                      readOnly
+                      aria-label="API Key"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-icon"
+                      onClick={() => setShowApiKey((prev) => !prev)}
+                      disabled={!config?.api_key}
+                      aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
+                      title={showApiKey ? 'Hide API key' : 'Show API key'}
+                    >
+                      {showApiKey ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={handleCopyKey}
+                      disabled={!config?.api_key}
+                    >
+                      {copiedKey ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
+                      {copiedKey ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
                 </div>
 
-                <div className="text-muted small mb-3">
+                <p className="api-key-meta">
                   Last used:{' '}
                   <strong>
                     {config?.api_key_last_used_time
                       ? new Date(config.api_key_last_used_time).toLocaleString()
                       : 'Never'}
                   </strong>
-                </div>
+                </p>
 
                 <div className="curl-box">
-                  <div className="d-flex justify-content-between align-items-center mb-1">
-                    <span className="small fw-semibold text-muted">Trigger command</span>
-                    <button
-                      type="button"
-                      className="btn btn-link btn-sm p-0 text-decoration-none"
-                      onClick={handleCopyCurl}
-                    >
-                      <i className={`bi ${copiedCurl ? 'bi-check2' : 'bi-clipboard'} me-1`}></i>
+                  <div className="curl-header">
+                    <span className="curl-label">Trigger command</span>
+                    <button type="button" className="btn-link" onClick={handleCopyCurl}>
+                      {copiedCurl ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                       {copiedCurl ? 'Copied' : 'Copy curl'}
                     </button>
                   </div>
-                  <pre className="curl-pre mb-0">
+                  <pre className="curl-pre">
                     <code>{displayedCurlSnippet}</code>
                   </pre>
                 </div>
               </section>
 
-              <section className="config-card mb-4">
-                <h2 className="config-card-title mb-2">
-                  <i className="bi bi-broadcast me-2"></i>
-                  Notification URL
-                </h2>
-                <p className="text-muted small mb-3">
+              <section className="card config-card">
+                <h2>Notification URL</h2>
+                <p className="config-description">
                   Reminders will be POSTed directly to this Apprise or webhook endpoint when
                   triggered.
                 </p>
 
                 <form onSubmit={handleSaveNotificationUrl}>
-                  <div className="mb-3">
+                  <div className="field">
                     <input
                       type="text"
-                      className="form-control config-url-input"
                       placeholder="http://apprise:8000/notify/your-key"
                       value={notificationUrl}
                       onChange={(e) => {
@@ -667,62 +788,60 @@ const App: React.FC = () => {
                         if (urlFeedback) setUrlFeedback(null);
                       }}
                       aria-label="Notification URL"
+                      disabled={savingUrl}
                     />
+                    <span className="hint">
+                      Leave blank to clear your Notification URL. Required for scheduled and
+                      recurring reminders.
+                    </span>
                   </div>
 
                   {urlFeedback && (
-                    <div
-                      className={`alert py-2 px-3 small ${
-                        urlFeedback.type === 'success' ? 'alert-success' : 'alert-danger'
-                      }`}
-                      role="alert"
+                    <p
+                      className={
+                        urlFeedback.type === 'success' ? 'status-message' : 'error-banner'
+                      }
+                      role={urlFeedback.type === 'success' ? 'status' : 'alert'}
                     >
                       {urlFeedback.message}
-                    </div>
+                    </p>
                   )}
 
-                  <div className="d-flex justify-content-end">
-                    <button
-                      type="submit"
-                      className="btn btn-primary config-save-btn"
-                      disabled={savingUrl}
-                    >
-                      {savingUrl ? 'Saving...' : 'Save'}
+                  <div className="actions-end">
+                    <button type="submit" className="btn btn-primary" disabled={savingUrl}>
+                      {savingUrl ? 'Saving…' : 'Save'}
                     </button>
                   </div>
                 </form>
               </section>
 
-              <section className="config-card">
-                <div className="d-flex justify-content-between align-items-center mb-2">
-                  <h2 className="config-card-title mb-0">
-                    <i className="bi bi-globe2 me-2"></i>
-                    Timezone
-                  </h2>
+              <section className="card config-card">
+                <div className="config-card-header">
+                  <h2>Timezone</h2>
                   <button
                     type="button"
-                    className="btn btn-outline-secondary btn-sm"
+                    className="btn btn-secondary btn-sm"
                     onClick={handleDetectBrowserTimezone}
+                    disabled={savingTimezone}
                   >
-                    <i className="bi bi-crosshair me-1"></i>
                     Detect from browser
                   </button>
                 </div>
-                <p className="text-muted small mb-3">
+                <p className="config-description">
                   Used for interpreting scheduled dates and recurring reminder times (including
                   daylight saving time).
                 </p>
 
                 <form onSubmit={handleSaveTimezone}>
-                  <div className="mb-3">
+                  <div className="field">
                     <select
-                      className="form-select config-url-input"
                       value={timezone}
                       onChange={(e) => {
                         setTimezone(e.target.value);
                         if (timezoneFeedback) setTimezoneFeedback(null);
                       }}
                       aria-label="Timezone"
+                      disabled={savingTimezone}
                     >
                       {timezoneOptions.map((tz) => (
                         <option key={tz} value={tz}>
@@ -730,31 +849,44 @@ const App: React.FC = () => {
                         </option>
                       ))}
                     </select>
+                    <span className="hint">
+                      Times entered when scheduling or editing reminders use this timezone.
+                    </span>
                   </div>
 
                   {timezoneFeedback && (
-                    <div
-                      className={`alert py-2 px-3 small ${
-                        timezoneFeedback.type === 'success' ? 'alert-success' : 'alert-danger'
-                      }`}
-                      role="alert"
+                    <p
+                      className={
+                        timezoneFeedback.type === 'success' ? 'status-message' : 'error-banner'
+                      }
+                      role={timezoneFeedback.type === 'success' ? 'status' : 'alert'}
                     >
                       {timezoneFeedback.message}
-                    </div>
+                    </p>
                   )}
 
-                  <div className="d-flex justify-content-end">
-                    <button
-                      type="submit"
-                      className="btn btn-primary config-save-btn"
-                      disabled={savingTimezone}
-                    >
-                      {savingTimezone ? 'Saving...' : 'Save'}
+                  <div className="actions-end">
+                    <button type="submit" className="btn btn-primary" disabled={savingTimezone}>
+                      {savingTimezone ? 'Saving…' : 'Save'}
                     </button>
                   </div>
                 </form>
               </section>
             </>
+          )}
+
+          {rotateConfirmOpen && (
+            <ConfirmModal
+              title="Rotate API key?"
+              description="Rotating your API key will immediately invalidate the previous key. Any automation using the old key will stop working until updated."
+              confirmLabel="Rotate key"
+              busyLabel="Rotating…"
+              destructive
+              busy={rotatingKey}
+              error={rotateError}
+              onConfirm={handleConfirmRotateApiKey}
+              onCancel={handleCancelRotate}
+            />
           )}
         </div>
       )}
