@@ -1,0 +1,57 @@
+name: macOS
+
+on:
+  push:
+    branches:
+      - main
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-backend:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            arch: amd64
+            release_name: reminders-macos-amd64
+          - target: aarch64-apple-darwin
+            arch: arm64
+            release_name: reminders-macos-arm64
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build binary
+        run: cargo build --manifest-path backend/Cargo.toml --release --target ${{ matrix.target }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-${{ matrix.arch }}-macos-latest
+          path: backend/target/${{ matrix.target }}/release/reminders-backend
+
+      - name: Prepare release asset
+        if: github.event_name == 'release'
+        shell: bash
+        run: cp "backend/target/${{ matrix.target }}/release/reminders-backend" "${{ matrix.release_name }}"
+
+      - name: Upload release asset
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: ${{ matrix.release_name }}
