@@ -4,6 +4,7 @@ import {
   localInputToUtcIso,
   utcIsoToLocalInput,
 } from './timezone';
+import { AlertTriangleIcon, CloseIcon, GlobeIcon } from './Icons';
 
 export type TriggerType = 'webhook' | 'webhook_not_before' | 'scheduled' | 'recurring';
 
@@ -41,7 +42,9 @@ interface EditReminderModalProps {
   reminder: ReminderItem;
   activeTimezone: string;
   hasNotificationUrl: boolean;
+  isDeleteConfirmOpen: boolean;
   onSave: (id: number, payload: ReminderUpdatePayload) => Promise<void>;
+  onRequestDelete: (reminder: ReminderItem) => void;
   onClose: () => void;
   onGoToConfig: () => void;
 }
@@ -50,7 +53,9 @@ const EditReminderModal: React.FC<EditReminderModalProps> = ({
   reminder,
   activeTimezone,
   hasNotificationUrl,
+  isDeleteConfirmOpen,
   onSave,
+  onRequestDelete,
   onClose,
   onGoToConfig,
 }) => {
@@ -72,13 +77,13 @@ const EditReminderModal: React.FC<EditReminderModalProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) {
+      if (e.key === 'Escape' && !saving && !isDeleteConfirmOpen) {
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, saving]);
+  }, [onClose, saving, isDeleteConfirmOpen]);
 
   const toggleDay = (dayKey: string) => {
     setRecurrenceDays((prev) =>
@@ -142,58 +147,55 @@ const EditReminderModal: React.FC<EditReminderModalProps> = ({
 
   return (
     <div
-      className="modal-backdrop-custom"
+      className="modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-labelledby="edit-reminder-modal-title"
       onClick={() => {
-        if (!saving) onClose();
+        if (!saving && !isDeleteConfirmOpen) onClose();
       }}
     >
-      <div className="modal-card-custom" onClick={(e) => e.stopPropagation()}>
-        <div className="d-flex justify-content-between align-items-center mb-3">
-          <h2 id="edit-reminder-modal-title" className="h5 mb-0 fw-semibold">
-            Edit Reminder
-          </h2>
+      <div className="card modal-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2 id="edit-reminder-modal-title">Edit Reminder</h2>
           <button
             type="button"
-            className="btn-close"
+            className="btn btn-secondary btn-icon"
             aria-label="Close"
             onClick={onClose}
             disabled={saving}
-          />
+          >
+            <CloseIcon size={16} />
+          </button>
         </div>
 
         <form onSubmit={handleSubmit}>
-          <div className="mb-3">
-            <label htmlFor="edit-reminder-message" className="form-label small fw-semibold">
-              Message
-            </label>
+          <div className="field">
+            <label htmlFor="edit-reminder-message">Message</label>
             <input
               id="edit-reminder-message"
               type="text"
-              className="form-control modal-input"
               value={message}
               onChange={(e) => {
                 setMessage(e.target.value);
                 if (error) setError(null);
               }}
               placeholder="Reminder message"
+              autoFocus
+              disabled={saving}
             />
           </div>
 
-          <div className="mb-3">
-            <label htmlFor="edit-trigger-type" className="form-label small fw-semibold">
-              When to trigger
-            </label>
+          <div className="field">
+            <label htmlFor="edit-trigger-type">When to trigger</label>
             <select
               id="edit-trigger-type"
-              className="form-select modal-input"
               value={triggerType}
               onChange={(e) => {
                 setTriggerType(e.target.value as TriggerType);
                 if (error) setError(null);
               }}
+              disabled={saving}
             >
               <option value="webhook">When I get home</option>
               <option value="webhook_not_before">When I get home (not before)</option>
@@ -203,55 +205,52 @@ const EditReminderModal: React.FC<EditReminderModalProps> = ({
           </div>
 
           {(triggerType === 'webhook_not_before' || triggerType === 'scheduled') && (
-            <div className="mb-3">
-              <label htmlFor="edit-trigger-at" className="form-label small fw-semibold">
+            <div className="field">
+              <label htmlFor="edit-trigger-at">
                 {triggerType === 'webhook_not_before' ? 'Not before' : 'Date & time'}
               </label>
               <input
                 id="edit-trigger-at"
                 type="datetime-local"
-                className="form-control modal-input"
                 value={localDateTime}
                 onChange={(e) => {
                   setLocalDateTime(e.target.value);
                   if (error) setError(null);
                 }}
+                disabled={saving}
               />
             </div>
           )}
 
           {triggerType === 'recurring' && (
             <>
-              <div className="mb-3">
-                <label htmlFor="edit-recurrence-time" className="form-label small fw-semibold">
-                  Time
-                </label>
+              <div className="field">
+                <label htmlFor="edit-recurrence-time">Time</label>
                 <input
                   id="edit-recurrence-time"
                   type="time"
-                  className="form-control modal-input"
                   value={recurrenceTime}
                   onChange={(e) => {
                     setRecurrenceTime(e.target.value);
                     if (error) setError(null);
                   }}
+                  disabled={saving}
                 />
               </div>
 
-              <div className="mb-3">
-                <span className="form-label small fw-semibold d-block">Days of week</span>
-                <div className="weekday-toggle-group">
+              <div className="field">
+                <span className="field-label">Days of week</span>
+                <div className="tag-pill-group" role="group" aria-label="Days of week">
                   {WEEKDAYS.map((day) => {
                     const selected = recurrenceDays.includes(day.key);
                     return (
                       <button
                         key={day.key}
                         type="button"
-                        className={`btn btn-sm weekday-btn ${
-                          selected ? 'btn-primary' : 'btn-outline-secondary'
-                        }`}
+                        className={`tag-pill${selected ? ' active' : ''}`}
                         aria-pressed={selected}
                         onClick={() => toggleDay(day.key)}
+                        disabled={saving}
                       >
                         {day.label}
                       </button>
@@ -262,59 +261,72 @@ const EditReminderModal: React.FC<EditReminderModalProps> = ({
             </>
           )}
 
-          <div className="d-flex justify-content-between align-items-center text-muted small mb-3">
-            <span>
-              <i className="bi bi-globe2 me-1"></i>
+          <div className="tz-info-row">
+            <span className="tz-info-label">
+              <GlobeIcon size={14} />
               Timezone: <strong>{activeTimezone}</strong>
             </span>
             <button
               type="button"
-              className="btn btn-link btn-sm p-0 text-decoration-none"
+              className="btn-link"
               onClick={() => {
                 onClose();
                 onGoToConfig();
               }}
+              disabled={saving}
             >
               Change in Config
             </button>
           </div>
 
           {needsNotificationUrl && !hasNotificationUrl && (
-            <div className="alert alert-warning py-2 px-3 small mb-3" role="alert">
-              <i className="bi bi-exclamation-triangle-fill me-2"></i>
-              Your Notification URL is not set yet. Scheduled and recurring reminders require a
-              Notification URL in{' '}
-              <button
-                type="button"
-                className="btn btn-link btn-sm p-0 align-baseline text-decoration-underline"
-                onClick={() => {
-                  onClose();
-                  onGoToConfig();
-                }}
-              >
-                Config
-              </button>
-              .
+            <div className="warning-message" role="alert">
+              <AlertTriangleIcon size={16} />
+              <span>
+                Your Notification URL is not set yet. Scheduled and recurring reminders require a
+                Notification URL in{' '}
+                <button
+                  type="button"
+                  className="btn-link warning-link"
+                  onClick={() => {
+                    onClose();
+                    onGoToConfig();
+                  }}
+                >
+                  Config
+                </button>
+                .
+              </span>
             </div>
           )}
 
           {error && (
-            <div className="alert alert-danger py-2 px-3 small mb-3" role="alert">
+            <p className="error-banner" role="alert">
               {error}
-            </div>
+            </p>
           )}
 
-          <div className="d-flex justify-content-end gap-2">
+          <div className="actions">
+            <div className="actions-left">
+              <button type="submit" className="btn btn-primary" disabled={saving}>
+                {saving ? 'Saving…' : 'Save'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={onClose}
+                disabled={saving}
+              >
+                Cancel
+              </button>
+            </div>
             <button
               type="button"
-              className="btn btn-outline-secondary modal-action-btn"
-              onClick={onClose}
+              className="btn btn-danger"
+              onClick={() => onRequestDelete(reminder)}
               disabled={saving}
             >
-              Cancel
-            </button>
-            <button type="submit" className="btn btn-primary modal-action-btn" disabled={saving}>
-              {saving ? 'Saving...' : 'Save'}
+              Delete
             </button>
           </div>
         </form>
