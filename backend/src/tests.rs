@@ -17,7 +17,7 @@ use tower::ServiceExt;
 use url::Url;
 
 use crate::{
-    build_app,
+    build_app, build_app_with_public_dir,
     config::Config,
     crypto, db,
     handlers::AppState,
@@ -2213,4 +2213,270 @@ async fn test_mcp_and_oauth_routes_are_removed() {
             ct
         );
     }
+}
+
+struct TempPublicDir(std::path::PathBuf);
+
+impl TempPublicDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "{}-{}-{}",
+            prefix,
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).expect("create temp public/assets");
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><html><body>reminders</body></html>",
+        )
+        .expect("write index.html");
+        std::fs::write(
+            dir.join("assets/bundle.12345678.js"),
+            "console.log('reminders');",
+        )
+        .expect("write bundle");
+        std::fs::write(dir.join("robots.txt"), "User-agent: *\nDisallow:\n")
+            .expect("write robots.txt");
+        Self(dir)
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Drop for TempPublicDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn test_cache_control_headers_and_assets_routing() {
+    let public_dir = TempPublicDir::new("reminders-cache-test");
+
+    // 1. Dev mode: authenticated SPA routes, hashed assets, missing asset 404, un-hashed static, API
+    let dev_config = make_config("dev", None, None);
+    let dev_state = make_app_state(dev_config).await;
+    let dev_app = build_app_with_public_dir(dev_state, public_dir.path());
+
+    for path in ["/", "/config", "/index.html"] {
+        let resp = dev_app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={}", path);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache, no-store, must-revalidate"),
+            "path={}",
+            path
+        );
+    }
+
+    let asset_resp = dev_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/bundle.12345678.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
+    );
+
+    let missing_asset = dev_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/missing.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_asset
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let missing_body = String::from_utf8(
+        axum::body::to_bytes(missing_asset.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!missing_body.contains("<!doctype html>"));
+
+    // HTML placed under /assets/ must never be marked immutable
+    std::fs::write(
+        public_dir.path().join("assets/unexpected.html"),
+        "<html><body>not immutable</body></html>",
+    )
+    .unwrap();
+    let html_asset = dev_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/unexpected.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_asset.status(), StatusCode::OK);
+    assert_eq!(
+        html_asset
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let robots_resp = dev_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/robots.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(robots_resp.status(), StatusCode::OK);
+    assert_eq!(
+        robots_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    let api_resp = dev_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/reminders")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_resp.status(), StatusCode::OK);
+    assert_eq!(
+        api_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // 2. OIDC mode: unauthenticated /assets/* -> 401 + no-store; /api/* and /auth/* -> no-store
+    let key = RsaKeyPair::generate("kid-cache");
+    let (issuer, _idp) = start_mock_idp(key).await;
+    let prod_config = make_config(
+        "prod",
+        Some(issuer),
+        Some("0123456789abcdef0123456789abcdef".to_string()),
+    );
+    let prod_state = make_app_state(prod_config.clone()).await;
+    let prod_app = build_app_with_public_dir(prod_state, public_dir.path());
+
+    let unauth_asset = prod_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/bundle.12345678.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_asset.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_asset
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let unauth_api = prod_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/user-info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_api.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_api
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let auth_login = prod_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_login.status(), StatusCode::FOUND);
+    assert_eq!(
+        auth_login
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let session_cookie = format!(
+        "{}={}",
+        SESSION_COOKIE_NAME,
+        oidc::build_session_cookie_value(&prod_config, "alice".into(), "Alice".into(), None)
+            .unwrap()
+    );
+    let auth_asset = prod_app
+        .oneshot(
+            Request::builder()
+                .uri("/assets/bundle.12345678.js")
+                .header(header::COOKIE, &session_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_asset.status(), StatusCode::OK);
+    assert_eq!(
+        auth_asset
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
+    );
 }

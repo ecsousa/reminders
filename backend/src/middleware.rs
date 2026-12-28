@@ -262,3 +262,44 @@ pub async fn spa_auth_middleware(
 
     oidc::start_oidc_login(&state, req.headers(), return_to.as_deref()).await
 }
+
+pub async fn cache_control_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let mut resp = next.run(req).await;
+    let status = resp.status();
+    let is_html = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| {
+            let ct = ct.trim().to_ascii_lowercase();
+            ct == "text/html" || ct.starts_with("text/html;")
+        })
+        .unwrap_or(false);
+
+    let cache_value = if path == "/api"
+        || path.starts_with("/api/")
+        || path == "/auth"
+        || path.starts_with("/auth/")
+    {
+        "no-store"
+    } else if path.starts_with("/assets/") {
+        if status == StatusCode::OK && !is_html {
+            "private, max-age=31536000, immutable"
+        } else {
+            "no-store"
+        }
+    } else if is_html || path == "/" || path == "/config" || path == "/index.html" {
+        "no-cache, no-store, must-revalidate"
+    } else if matches!(status, StatusCode::OK | StatusCode::NOT_MODIFIED) {
+        "no-cache"
+    } else {
+        "no-store"
+    };
+
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static(cache_value),
+    );
+    resp
+}
