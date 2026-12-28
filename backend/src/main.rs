@@ -21,6 +21,7 @@ use axum::{
 };
 use reqwest::Client;
 use serde_json::json;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -43,6 +44,10 @@ async fn api_not_found_fallback(
 }
 
 pub fn build_app(app_state: Arc<AppState>) -> Router {
+    build_app_with_public_dir(app_state, PathBuf::from("public"))
+}
+
+pub fn build_app_with_public_dir(app_state: Arc<AppState>, public_dir: PathBuf) -> Router {
     let web_api_routes = Router::new()
         .route("/user-info", get(handlers::get_user_info))
         .route(
@@ -74,20 +79,25 @@ pub fn build_app(app_state: Arc<AppState>) -> Router {
         .route("/auth/logout", post(oidc::auth_logout))
         .route("/healthz", get(oidc::healthz));
 
-    let static_dir = ServeDir::new("public").fallback(ServeFile::new("public/index.html"));
-    let spa_service =
-        Router::new()
-            .fallback_service(static_dir)
-            .layer(axum_middleware::from_fn_with_state(
-                app_state.clone(),
-                middleware::spa_auth_middleware,
-            ));
+    let assets_dir = ServeDir::new(public_dir.join("assets"));
+    let static_dir =
+        ServeDir::new(&public_dir).fallback(ServeFile::new(public_dir.join("index.html")));
+    let spa_service = Router::new()
+        .nest_service("/assets", assets_dir)
+        .fallback_service(static_dir)
+        .layer(axum_middleware::from_fn_with_state(
+            app_state.clone(),
+            middleware::spa_auth_middleware,
+        ));
 
     Router::new()
         .nest("/api", api_routes)
         .merge(auth_routes)
         .fallback_service(spa_service)
         .with_state(app_state)
+        .layer(axum_middleware::from_fn(
+            middleware::cache_control_middleware,
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
                 tracing::info_span!(

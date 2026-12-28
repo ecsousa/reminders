@@ -45,4 +45,6 @@ This document contains architectural details, technical constraints, and convent
 ## Build & Deployment Notes
 
 - Do **not** commit `public/` or `frontend/dist/` build artifacts to Git; `Dockerfile` compiles the frontend in a multi-stage build and copies `frontend/dist/` to `/app/public/`.
+- Production webpack builds emit content-hashed bundles at `assets/bundle.[contenthash:8].js` (with `output.clean: true` and `publicPath: '/'`); dev builds emit `bundle.js` for HMR.
+- Backend `Cache-Control` policy (`backend/src/middleware.rs`): `/assets/*` returns `private, max-age=31536000, immutable` only on `200 OK` non-HTML responses (`no-store` on non-200); HTML/SPA document routes (`/`, `/config`, `/index.html`, or any `text/html` response) return `no-cache, no-store, must-revalidate`; other static files return `no-cache` on `200`/`304` (`no-store` otherwise); `/api/*` and `/auth/*` return `no-store`.
 - `frontend/webpack.config.js` proxies both `/api` and `/auth` to `http://localhost:8080` during local development.
