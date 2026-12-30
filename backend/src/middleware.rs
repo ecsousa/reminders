@@ -263,6 +263,13 @@ pub async fn spa_auth_middleware(
     oidc::start_oidc_login(&state, req.headers(), return_to.as_deref()).await
 }
 
+fn is_public_icon_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/favicon.ico" | "/favicon.png" | "/apple-touch-icon.png"
+    )
+}
+
 pub async fn cache_control_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
@@ -283,6 +290,12 @@ pub async fn cache_control_middleware(req: Request, next: Next) -> Response {
         || path.starts_with("/auth/")
     {
         "no-store"
+    } else if is_public_icon_path(&path) {
+        if matches!(status, StatusCode::OK | StatusCode::NOT_MODIFIED) {
+            "public, max-age=86400"
+        } else {
+            "no-store"
+        }
     } else if path.starts_with("/assets/") {
         if status == StatusCode::OK && !is_html {
             "private, max-age=31536000, immutable"

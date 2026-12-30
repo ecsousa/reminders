@@ -79,6 +79,20 @@ pub fn build_app_with_public_dir(app_state: Arc<AppState>, public_dir: PathBuf) 
         .route("/auth/logout", post(oidc::auth_logout))
         .route("/healthz", get(oidc::healthz));
 
+    let public_icon_routes = Router::new()
+        .route_service(
+            "/favicon.ico",
+            ServeFile::new(public_dir.join("favicon.ico")),
+        )
+        .route_service(
+            "/favicon.png",
+            ServeFile::new(public_dir.join("favicon.png")),
+        )
+        .route_service(
+            "/apple-touch-icon.png",
+            ServeFile::new(public_dir.join("apple-touch-icon.png")),
+        );
+
     let assets_dir = ServeDir::new(public_dir.join("assets"));
     let static_dir =
         ServeDir::new(&public_dir).fallback(ServeFile::new(public_dir.join("index.html")));
@@ -93,6 +107,7 @@ pub fn build_app_with_public_dir(app_state: Arc<AppState>, public_dir: PathBuf) 
     Router::new()
         .nest("/api", api_routes)
         .merge(auth_routes)
+        .merge(public_icon_routes)
         .fallback_service(spa_service)
         .with_state(app_state)
         .layer(axum_middleware::from_fn(

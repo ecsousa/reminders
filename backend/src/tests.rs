@@ -335,19 +335,19 @@ async fn test_unauthenticated_spa_redirects_and_api_returns_401_and_ignores_auth
     .unwrap();
     assert_eq!(missing_body["error"], "unauthorized");
 
-    // 5. Unauthenticated /favicon.ico returns 401 without setting reminders_oidc_tx
-    let favicon_resp = app
+    // 5. Unauthenticated non-public static subresource (/robots.txt) returns 401 without setting reminders_oidc_tx
+    let robots_resp = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/favicon.ico")
+                .uri("/robots.txt")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(favicon_resp.status(), StatusCode::UNAUTHORIZED);
-    assert!(extract_set_cookie(favicon_resp.headers(), OIDC_TX_COOKIE_NAME).is_none());
+    assert_eq!(robots_resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(extract_set_cookie(robots_resp.headers(), OIDC_TX_COOKIE_NAME).is_none());
 
     // 6. validate_return_to rejects /auth/* and /api/* prefixes to prevent loops
     assert_eq!(oidc::validate_return_to(Some("/auth/login")), "/");
@@ -2479,4 +2479,135 @@ async fn test_cache_control_headers_and_assets_routing() {
             .and_then(|v| v.to_str().ok()),
         Some("private, max-age=31536000, immutable")
     );
+}
+
+#[tokio::test]
+async fn test_public_favicon_routes_unauthenticated_and_caching() {
+    let public_dir = TempPublicDir::new("reminders-favicon-test");
+    let favicon_ico_bytes = b"\x00\x00\x01\x00fake-ico-bytes".to_vec();
+    let favicon_png_bytes = b"\x89PNG\r\n\x1a\nfake-favicon-png".to_vec();
+    let apple_icon_bytes = b"\x89PNG\r\n\x1a\nfake-apple-touch-icon".to_vec();
+
+    std::fs::write(public_dir.path().join("favicon.ico"), &favicon_ico_bytes)
+        .expect("write favicon.ico");
+    std::fs::write(public_dir.path().join("favicon.png"), &favicon_png_bytes)
+        .expect("write favicon.png");
+    std::fs::write(
+        public_dir.path().join("apple-touch-icon.png"),
+        &apple_icon_bytes,
+    )
+    .expect("write apple-touch-icon.png");
+
+    let key = RsaKeyPair::generate("kid-favicon");
+    let (issuer, _idp) = start_mock_idp(key).await;
+    let prod_config = make_config(
+        "prod",
+        Some(issuer),
+        Some("0123456789abcdef0123456789abcdef".to_string()),
+    );
+    let prod_state = make_app_state(prod_config).await;
+    let prod_app = build_app_with_public_dir(prod_state.clone(), public_dir.path());
+
+    // Unauthenticated icon requests succeed with expected Content-Type, exact bytes, and cache header
+    let cases = [
+        ("/favicon.ico", "image/x-icon", favicon_ico_bytes.as_slice()),
+        ("/favicon.png", "image/png", favicon_png_bytes.as_slice()),
+        (
+            "/apple-touch-icon.png",
+            "image/png",
+            apple_icon_bytes.as_slice(),
+        ),
+    ];
+
+    for (path, expected_ct_prefix, expected_bytes) in cases {
+        let resp = prod_app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={}", path);
+        assert!(
+            extract_set_cookie(resp.headers(), OIDC_TX_COOKIE_NAME).is_none(),
+            "path={} must not set OIDC tx cookie",
+            path
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400"),
+            "path={}",
+            path
+        );
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.starts_with(expected_ct_prefix)
+                || (path == "/favicon.ico" && ct == "image/vnd.microsoft.icon"),
+            "path={} unexpected content-type={}",
+            path,
+            ct
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected_bytes, "path={}", path);
+    }
+
+    // Non-public static paths remain 401 + no-store when unauthenticated
+    for path in ["/robots.txt", "/assets/bundle.12345678.js"] {
+        let resp = prod_app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={}", path);
+        assert!(
+            extract_set_cookie(resp.headers(), OIDC_TX_COOKIE_NAME).is_none(),
+            "path={} must not set OIDC tx cookie",
+            path
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "path={}",
+            path
+        );
+    }
+
+    // Missing icon files return 404 Not Found with Cache-Control: no-store (never index.html)
+    let empty_dir = TempPublicDir::new("reminders-favicon-missing-test");
+    let empty_app = build_app_with_public_dir(prod_state, empty_dir.path());
+    for path in ["/favicon.ico", "/favicon.png", "/apple-touch-icon.png"] {
+        let resp = empty_app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path={}", path);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "path={}",
+            path
+        );
+        let body = String::from_utf8_lossy(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            !body.contains("<!doctype html>"),
+            "missing {} must not fall back to index.html",
+            path
+        );
+    }
 }
