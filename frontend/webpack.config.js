@@ -1,6 +1,33 @@
+const fs = require('fs');
 const path = require('path');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 const webpack = require('webpack');
+
+const PUBLIC_ICON_FILES = [
+  'favicon.png',
+  'favicon.ico',
+  'apple-touch-icon.png'
+];
+
+class CopyPublicIconsPlugin {
+  apply(compiler) {
+    compiler.hooks.thisCompilation.tap('CopyPublicIconsPlugin', (compilation) => {
+      compilation.hooks.processAssets.tap(
+        {
+          name: 'CopyPublicIconsPlugin',
+          stage: webpack.Compilation.PROCESS_ASSETS_STAGE_ADDITIONAL
+        },
+        () => {
+          for (const filename of PUBLIC_ICON_FILES) {
+            const filePath = path.resolve(__dirname, 'public', filename);
+            compilation.fileDependencies.add(filePath);
+            compilation.emitAsset(filename, new webpack.sources.RawSource(fs.readFileSync(filePath)));
+          }
+        }
+      );
+    });
+  }
+}
 
 module.exports = (env, argv) => {
   const isDev = argv.mode === 'development';
@@ -35,6 +62,7 @@ module.exports = (env, argv) => {
       new HtmlWebpackPlugin({
         template: './public/index.html'
       }),
+      new CopyPublicIconsPlugin(),
       new webpack.DefinePlugin({
         'process.env.REACT_APP_VERSION': JSON.stringify(process.env.REACT_APP_VERSION)
       })
