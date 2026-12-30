@@ -104,6 +104,8 @@ const formatReminderCount = (count: number): string => {
   return `${count} reminders`;
 };
 
+const appVersion = (process.env.REACT_APP_VERSION || '').trim() || 'local build';
+
 const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>(() => getEffectiveTheme());
   const [route, setRoute] = useState<ActiveRoute>(() => getRouteFromPath(window.location.pathname));
@@ -890,6 +892,10 @@ const App: React.FC = () => {
           )}
         </div>
       )}
+
+      <footer className="app-footer">
+        <p className="muted">Reminders &middot; {appVersion}</p>
+      </footer>
     </div>
   );
 };
